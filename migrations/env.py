@@ -11,7 +11,7 @@ app already depends on.
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import text
+from sqlalchemy.schema import CreateSchema
 
 from app.config import DB_SCHEMA
 from app.db_migrations import make_engine, sqlalchemy_url
@@ -53,7 +53,7 @@ def run_migrations_online() -> None:
     connectable = make_engine(_url())
     with connectable.connect() as connection:
         if DB_SCHEMA != "public":
-            connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {DB_SCHEMA}"))
+            connection.execute(CreateSchema(DB_SCHEMA, if_not_exists=True))
             connection.commit()
         context.configure(
             connection=connection,

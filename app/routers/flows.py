@@ -497,7 +497,10 @@ def _load_flow_graph(flow_id: int) -> tuple[dict, dict]:
 def _scenario_key(path: list[str]) -> str:
     """Deterministic id from the ordered path. The planner never returns two identical
     paths for one flow, so this is unique per flow — and stable across calls."""
-    return hashlib.sha1(_json.dumps(path).encode()).hexdigest()[:16]
+    # SHA1 here only derives a stable id, not a security control; changing the algorithm
+    # would change ids already stored in flow_scenarios.scenario_key.
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+    return hashlib.sha1(_json.dumps(path).encode(), usedforsecurity=False).hexdigest()[:16]
 
 
 def _plan_scenarios(graph: dict, max_scenarios: int) -> list[dict]:
@@ -614,7 +617,11 @@ def _interrupt_scenario_key(interrupt_key: str, step: str | None, base_path: lis
     interrupt fired at the same caller turn) cannot collide. Same convention as
     _scenario_key."""
     identity = {"interrupt": interrupt_key, "at": step, "base": base_path}
-    return hashlib.sha1(_json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+    # Non-security id hash — see _scenario_key.
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+    return hashlib.sha1(
+        _json.dumps(identity, sort_keys=True).encode(), usedforsecurity=False
+    ).hexdigest()[:16]
 
 
 def _interrupt_scenarios(graph: dict, interrupts: list) -> tuple[dict | None, list[dict]]:
