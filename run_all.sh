@@ -30,6 +30,14 @@ if [ ! -f "$BE/.env" ]; then
   echo "WARNING: $BE/.env missing — copy .env.example to .env and paste your OPENAI_API_KEY."
 fi
 
+# Apply database migrations before anything touches the DB. The backend refuses to start
+# against an out-of-date schema, so stop here with the real error if this fails.
+echo "Applying database migrations…"
+if ! ( cd "$BE" && "$BE/.venv/bin/alembic" upgrade head ); then
+  echo "ERROR: 'alembic upgrade head' failed — is PostgreSQL running and DATABASE_URL in .env correct?"
+  exit 1
+fi
+
 start_agent() { # name module port
   echo "  → $1 on :$3"
   ( cd "$BE" && "$PY" "$2" --port "$3" --log-level warning ) &

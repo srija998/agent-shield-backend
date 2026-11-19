@@ -39,6 +39,22 @@ services:
     networks:
       - agentshield-net
 
+  # One-shot: applies database migrations, then exits. backend and worker wait for it to
+  # finish successfully, so they never start against an out-of-date schema.
+  migrate:
+    build:
+      context: .
+    image: agentshield-backend:local
+    command: ["alembic", "upgrade", "head"]
+    env_file:
+      - docker/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - agentshield-net
+
   backend:
     build:
       context: .
@@ -46,8 +62,8 @@ services:
     env_file:
       - docker/.env
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "8100:8000"
     networks:
@@ -61,8 +77,8 @@ services:
     env_file:
       - docker/.env
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       temporal:
         condition: service_started
     networks:

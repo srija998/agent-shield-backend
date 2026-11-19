@@ -1,7 +1,7 @@
 """One-time copy of the old SQLite data into PostgreSQL.
 
 The backend moved from backend/agentshield.db to PostgreSQL; this carries the existing
-runs/reports over so replay keeps working. Run once, from backend/:
+runs/reports over so replay keeps working. Run once, from the repo root:
 
     python -m scripts.sqlite_to_postgres
 
@@ -12,7 +12,8 @@ import os
 import sqlite3
 import sys
 
-from app.db import get_conn, init_schema
+from app.db import get_conn
+from app.db_migrations import upgrade_to_head
 
 SQLITE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agentshield.db")
 
@@ -35,7 +36,7 @@ def main() -> int:
         print(f"no SQLite file at {SQLITE_PATH} — nothing to copy")
         return 0
 
-    init_schema()
+    upgrade_to_head()
     src = sqlite3.connect(SQLITE_PATH)
     src.row_factory = sqlite3.Row
     dst = get_conn()

@@ -154,9 +154,14 @@ All paths are relative to this repo's root.
   (`TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN`/`TWILIO_FROM_NUMBER`/`PUBLIC_BASE_URL`), and every
   sample agent's URL (`SAMPLE_AGENT_URLS`). Also loads `mapping.yaml` (internal key → display name and description) and
   `inventory.yaml` (which customers own which sample agents).
-- **`app/db.py`** — thin PostgreSQL layer over `psycopg`, no ORM. `init_schema()` creates
-  every table (idempotent, run on startup); everything else is a small, explicit
-  query/insert/update helper. Also `build_conversation_payload()`, which assembles one
+- **`app/db.py`** — thin PostgreSQL layer over `psycopg`, raw SQL, no ORM: every function is
+  a small, explicit query/insert/update helper.
+- **`migrations/` + `alembic.ini`** — the schema, as **Alembic** migrations (SQLAlchemy only
+  as Alembic's connection layer). `0001_baseline_schema` is the schema as it stood when
+  Alembic was introduced; it's idempotent, so it also upgrades a pre-Alembic database in
+  place. Applied with `alembic upgrade head` (run_all.sh, the Docker `migrate` service).
+- **`app/db_migrations.py`** — runs migrations from code and, on API startup,
+  `ensure_schema_current()` refuses to start against an out-of-date database. Also `build_conversation_payload()`, which assembles one
   conversation for the report (scenario meta + scores + messages + trace).
 - **`app/models.py`** — Pydantic request/response shapes.
 
@@ -492,7 +497,8 @@ model's raw output — see §5's judge.py notes and §13's Q&A on why that matte
 
 ## 9. Data model — PostgreSQL, `app/db.py`
 
-No ORM, no migrations — `init_schema()` runs on backend startup and is idempotent. 11 tables.
+Raw SQL, no ORM. The schema is managed by Alembic migrations (`migrations/versions/`) —
+apply with `alembic upgrade head`; add changes as new migrations. 11 tables.
 
 - **agents** — id, name, kind(sample|custom|mock — mock = dry run), endpoint_url,
   auth_header, request_template, response_path, description, **knowledge, knowledge_name**,
@@ -538,6 +544,7 @@ reused across as many runs as you like.
 |-------|--------|-----|
 | Backend | FastAPI + asyncio | async fan-out of scenarios/judging with a concurrency cap; tiny footprint |
 | Storage | **PostgreSQL** | a real multi-table relational model (customers, test-case libraries, run groups) outgrew SQLite's single-writer, single-file model |
+| Migrations | **Alembic** (SQLAlchemy only as its connection layer) | versioned, reviewable schema changes with a real downgrade; the app keeps raw SQL, so no ORM rewrite |
 | Execution | **Temporal** | a run survives a backend restart, and several agents run genuinely in parallel under one shared, fair concurrency budget — an in-process `asyncio` task could do neither |
 | LLM | OpenAI gpt-4o-mini | cheap, fast, JSON-mode; isolated in one wrapper so the provider is swappable |
 | Frontend | Next.js + Tailwind + framer-motion | modern, animated UI, App Router |

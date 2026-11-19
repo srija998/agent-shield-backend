@@ -11,8 +11,13 @@ this repo's root (there is no `backend/` folder any more — old comments that s
 `backend/...` mean the repo root).
 
 ## Stack
-- **API:** FastAPI (`app/main.py`, port **8100**), PostgreSQL via `psycopg` (no ORM, no
-  migrations — `app/db.py: init_schema()` is idempotent and runs on startup).
+- **API:** FastAPI (`app/main.py`, port **8100**), PostgreSQL via `psycopg` — raw SQL in
+  `app/db.py`, no ORM.
+- **Schema:** **Alembic** migrations in `migrations/versions/` (SQLAlchemy only as Alembic's
+  connection layer). Apply with `alembic upgrade head` (run_all.sh / docker `migrate` service
+  do it); the API only checks on startup that the DB is at head (`app/db_migrations.py`).
+  Any schema change = a new hand-written migration (`alembic revision -m "..." --rev-id
+  000N`) with a real `downgrade()` — never ALTER tables from app code.
 - **Execution:** **Temporal**. Every run is a workflow (`app/temporal/workflows.py`:
   `AgentTestWorkflow`, `RunGroupWorkflow`); every I/O step is an activity
   (`app/core/activities.py`). Worker: `python -m app.temporal.worker`. Without a reachable

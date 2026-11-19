@@ -41,6 +41,7 @@ createdb agentshield                    # PostgreSQL database (once)
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env                    # then paste your key into OPENAI_API_KEY=
+.venv/bin/alembic upgrade head          # create the tables (run_all.sh also does this)
 ```
 
 `.env` also holds `DATABASE_URL` (defaults to `postgresql://localhost:5432/agentshield`)
@@ -58,6 +59,7 @@ Then start the UI from the **agent-shield-frontend** repo (`npm run dev`) and op
 **http://localhost:3100**.
 
 Or with Docker: `cp docker/.env.example docker/.env`, add your key, then `docker compose up --build`.
+A one-shot `migrate` service applies the migrations before the backend and worker start.
 
 **Temporal is required, not optional.** Every crash-test run is submitted as a Temporal
 workflow (`AgentTestWorkflow` / `RunGroupWorkflow`) so it survives a backend restart and runs
@@ -71,6 +73,7 @@ temporal server start-dev      # UI at http://localhost:8233
 
 To run pieces by hand instead of `run_all.sh`:
 ```bash
+.venv/bin/alembic upgrade head                          # migrations first (backend won't start without them)
 .venv/bin/uvicorn app.main:app --port 8100              # backend
 .venv/bin/python -m app.temporal.worker                 # worker (needs the Temporal server up)
 .venv/bin/uvicorn sample_rag_bot.main:app --port 8002    # + any sample agent you want, see below
@@ -215,7 +218,8 @@ any endpoint, simulated at the HTTP layer).
 ---
 
 ## Data model (PostgreSQL, `app/db.py`)
-No ORM, no migrations — `init_schema()` runs on backend startup and is idempotent.
+Raw SQL through `psycopg` (no ORM). The schema is managed by **Alembic** migrations — see
+**Database migrations** below.
 
 11 tables:
 
@@ -237,6 +241,30 @@ No ORM, no migrations — `init_schema()` runs on backend startup and is idempot
 - **agent_flows** — uploaded flow versions (raw source, parsed nodes/edges, format, whether it
   was parsed deterministically or LLM-extracted).
 - **flow_scenarios** — saved planned paths/interrupt scenarios for a flow, with their scripts.
+
+## Database migrations
+The schema is owned by **Alembic** (`migrations/versions/`). SQLAlchemy is installed only as
+Alembic's connection layer — the app still uses raw SQL through `psycopg` (`app/db.py`).
+
+- **Apply:** `alembic upgrade head`. `run_all.sh` runs it before starting anything, and
+  Docker runs it in the one-shot `migrate` service. The backend does **not** change the schema
+  itself: on startup it only checks the database is at the latest revision, and refuses to
+  start (with the command to run) if it isn't.
+- **Existing databases:** the first migration (`0001_baseline_schema`) is the old
+  `init_schema()` SQL, which is idempotent — so `alembic upgrade head` works on an empty
+  database *and* on one created before Alembic, adding anything missing and keeping all data.
+  No `alembic stamp` needed.
+- **Add a schema change:**
+  ```bash
+  .venv/bin/alembic revision -m "add foo to agents" --rev-id 0002   # next number in sequence
+  ```
+  then write the SQL in the new file's `upgrade()` (`op.execute("ALTER TABLE …")` or
+  `op.add_column(...)`) **and** its `downgrade()`. Never change tables from `app/db.py`.
+  There are no ORM models, so `--autogenerate` does nothing — migrations are written by hand.
+- **Other commands:** `alembic current` (which revision the DB is at), `alembic history`,
+  `alembic downgrade -1` (undo the last migration), `alembic upgrade head --sql` (print the SQL
+  without running it — useful to review before a production deploy).
+- `tests/test_migrations.py` runs every migration up and down against a throwaway database.
 
 ## Execution & scoring
 - Every run goes through Temporal: `AgentTestWorkflow` (suite → play → judge → explain failures
@@ -305,6 +333,7 @@ sample agents.
 | `sample_voice_bot/` | sample voice agent (:8008) |
 | `sample_bot/` | old deterministic bot (:8001) — kept, not used |
 | `tests/` | pytest suite (`.venv/bin/pytest`) |
+| `migrations/`, `alembic.ini` | Alembic database migrations (see **Database migrations**) |
 | `scripts/` | smoke tests, curl helpers, one-time `sqlite_to_postgres.py` migration. The `test_phase*.sh` scripts are historical and still expect the backend on :8000 |
 | `docs/` | `PROJECT_GUIDE.md` (full walkthrough), `PHASES.md` (build history), `agent_kbs/` (sample agents' knowledge files to upload) |
 | `recordings/` | leftover WAV files from a removed conversation-recording feature; nothing writes here now |
