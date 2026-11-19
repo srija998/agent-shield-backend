@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.py[cod]
+*.db
+.venv/
+node_modules/
+dist/
+.DS_Store
+
+# Docker-only env (real secrets/creds) — docker/.env.example is the tracked template.
+/docker/.env

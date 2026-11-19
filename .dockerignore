@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.db
+.env
+.git
+.DS_Store
+docs/
+docker/
+tests/
