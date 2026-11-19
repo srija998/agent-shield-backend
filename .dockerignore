@@ -9,3 +9,6 @@ __pycache__/
 docs/
 docker/
 tests/
+.pytest_cache/
+# Leftover WAVs from the removed recording feature — nothing reads them (~15 MB).
+recordings/

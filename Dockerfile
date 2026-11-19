@@ -1,24 +1,46 @@
-# AgentShield backend image.
+# AgentShield backend image — multi-stage build.
 #
-# Shared by 8 compose services: backend (FastAPI), worker (Temporal worker), and all 6
-# sample agents (sample_rag_bot + sample_agents/*). They all live under backend/, share
-# backend/requirements.txt, and differ only in which module is run — so one image is
-# built once and reused, with docker-compose.yml overriding `command:` per service.
+# One image, shared by every Python service in docker-compose.yml: migrate (alembic),
+# backend (FastAPI), worker (Temporal worker) and the 6 sample agents. They differ only in
+# the `command:` compose gives each one.
 #
-# No application code here differs from running `uvicorn ...`/`python -m ...` locally;
-# --host 0.0.0.0 (set in docker-compose.yml commands, not here) is the only Docker-specific
-# adjustment, needed so other containers/published ports can reach the process at all.
-FROM python:3.12-slim
+#   1. builder — install requirements.txt into a virtualenv (/opt/venv), with pip and its
+#                build cache confined to this stage
+#   2. runtime — a fresh python:slim with only that virtualenv + the app code, run as a
+#                non-root user
+#
+# --host 0.0.0.0 (set in docker-compose.yml) is the only Docker-specific runtime change.
+
+# ---- 1. builder -------------------------------------------------------------
+FROM python:3.12-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+# ---- 2. runtime -------------------------------------------------------------
+FROM python:3.12-slim AS runtime
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+# Unprivileged user to run as. Nothing in the app writes to disk.
+RUN useradd --create-home --uid 10001 app
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=app:app . .
 
-COPY . .
+USER app
 
 EXPOSE 8000
 
-# Default: the backend API. Other services (worker, sample agents) override this in
-# docker-compose.yml.
+# Default: the backend API. Other services override this in docker-compose.yml.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -60,6 +60,11 @@ Then start the UI from the **agent-shield-frontend** repo (`npm run dev`) and op
 
 Or with Docker: `cp docker/.env.example docker/.env`, add your key, then `docker compose up --build`.
 A one-shot `migrate` service applies the migrations before the backend and worker start.
+Every Python service (migrate, backend, worker, the 6 sample agents) runs from one
+**multi-stage** image (`Dockerfile`): a builder stage installs `requirements.txt` into a
+virtualenv, and the final image is a clean `python:3.12-slim` with only that virtualenv + the
+code, running as a non-root user. `docs/`, `tests/` and `recordings/` are left out
+(`.dockerignore`).
 
 **Temporal is required, not optional.** Every crash-test run is submitted as a Temporal
 workflow (`AgentTestWorkflow` / `RunGroupWorkflow`) so it survives a backend restart and runs
