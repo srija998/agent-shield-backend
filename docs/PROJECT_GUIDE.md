@@ -5,6 +5,10 @@
 > and a judge Q&A. Nothing here is aspirational — it all describes code that exists in this
 > repo, as of the Postgres + Temporal architecture (not the original SQLite hackathon MVP;
 > see `docs/PHASES.md` for how it got here).
+>
+> **Repo split:** this is the **agent-shield-backend** repo. The UI lives in its own repo,
+> **agent-shield-frontend**. Paths below are relative to this repo's root — there is no
+> `backend/` folder any more. §6 describes the frontend for completeness.
 
 ---
 
@@ -39,11 +43,11 @@ code, its prompts, or its weights — just the endpoint.
 ```
 ┌─────────────────────────────┐        ┌──────────────────────────────┐
 │  FRONTEND (Next.js :3100)   │        │  AGENT(S) UNDER TEST          │
-│  Connect a new agent, or    │        │  (:8002–:8007) — 6 sample RAG │
-│  reuse an existing one      │        │  agents shipped with the repo,│
-│  Wizard: Connect→Verify→    │        │  or any third-party endpoint  │
-│  Knowledge→Configure→       │        │  POST /chat -> {reply, trace} │
-│  Review→Run→Results         │        │                                │
+│  Connect a new agent, or    │        │  (:8002–:8008) — 6 sample RAG │
+│  reuse an existing one      │        │  agents + 1 voice agent, or   │
+│  Wizard: Connect→Verify→    │        │  any third-party chat/voice   │
+│  Knowledge→Configure→       │        │  endpoint, or a dry run (LLM  │
+│  Review→Run→Results         │        │  plays the agent)             │
 └──────────────┬──────────────┘        └───────────────▲──────────────┘
                │ REST + polling                          │ black-box HTTP
                ▼                                          │ (adapter only)
@@ -76,8 +80,15 @@ code, its prompts, or its weights — just the endpoint.
   and development test genuinely non-deterministic agents, not scripted mocks — and the
   same pipeline works against any third-party HTTP endpoint.
 
-**Ports:** frontend `3100`, backend `8100`, Temporal server `7233` (Web UI `8233`), sample
-agents `8002`–`8007`. One command starts all of it: `./run_all.sh`.
+**Ports:** frontend `3100` (agent-shield-frontend repo), backend `8100`, Temporal server
+`7233` (Web UI `8233`), sample chat agents `8002`–`8007`, sample voice agent `8008`.
+`./run_all.sh` in this repo starts the backend, the 6 chat agents and Temporal; the frontend
+is started from its own repo with `npm run dev`.
+
+**Three kinds of agent under test:** a **chat** agent over HTTP, a **voice** agent (four
+protocols, §5.1), or a **dry run** — no endpoint at all, an LLM plays the agent from a system
+prompt (§5.2). On top of the generated test-case pipeline below there is also **flow-based
+testing** (§5.3) for agents that follow a defined call flow.
 
 ---
 
@@ -130,16 +141,18 @@ shows you exactly what will execute, including the adaptive follow-up questions.
 
 ## 5. Backend — file by file (what does what, where)
 
-All under `backend/`.
+All paths are relative to this repo's root.
 
 ### App wiring
 - **`app/main.py`** — FastAPI app. Enables CORS (open, local dev), creates the DB tables on
   startup, seeds the sample agents + inventory, and mounts the routers (`/runs`, `/agents`,
-  `/conversations`, `/inventory`). Exposes `GET /health`.
+  `/conversations`, `/inventory`, the flow routes, `/twilio`). Exposes `GET /health`.
 - **`app/config.py`** — loads env from `.env`: `OPENAI_API_KEY`, `LLM_MODEL` (gpt-4o-mini),
   `DATABASE_URL` (Postgres), `TEMPORAL_ADDRESS`/`TEMPORAL_TASK_QUEUE`, `AGENT_CONCURRENCY`/
-  `WORK_CONCURRENCY`, `MAX_SCENARIOS`, `PRICE_PER_1K_TOKENS`, and every sample agent's URL
-  (`SAMPLE_AGENT_URLS`). Also loads `mapping.yaml` (internal key → display name) and
+  `WORK_CONCURRENCY`/`WORKFLOW_TASK_CONCURRENCY`, `MAX_SCENARIOS`, `PRICE_PER_1K_TOKENS`, the
+  voice models (`VOICE_STT_MODEL`/`VOICE_TTS_MODEL`/`VOICE_TTS_VOICE`), Twilio
+  (`TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN`/`TWILIO_FROM_NUMBER`/`PUBLIC_BASE_URL`), and every
+  sample agent's URL (`SAMPLE_AGENT_URLS`). Also loads `mapping.yaml` (internal key → display name and description) and
   `inventory.yaml` (which customers own which sample agents).
 - **`app/db.py`** — thin PostgreSQL layer over `psycopg`, no ORM. `init_schema()` creates
   every table (idempotent, run on startup); everything else is a small, explicit
@@ -160,8 +173,10 @@ All under `backend/`.
   faults)` renders the agent's `request_template`, POSTs to its `endpoint_url` (with
   optional auth header), and extracts `reply` (via a dot-path) + `trace`. **Also simulates
   system/transport faults** (see §7.2). Fails safe: timeouts/errors return
-  `{"reply":"<error>","trace":{"error":...}}` instead of crashing. Seeds every sample agent
-  (`seed_sample_agent`, `seed_inventory`) on startup.
+  `{"reply":"<error>","trace":{"error":...}}` instead of crashing. Supports POST or GET (with
+  `query_param_map`). For a dry-run agent (`kind="mock"`) it never makes a request — it calls
+  `app/core/mock_agent.py` instead (§5.2). Seeds every sample agent (`seed_sample_agent`,
+  `seed_inventory`) on startup.
 - **`app/core/scenarios.py`** — `generate_scenarios(desc, selected_types, guidance,
   knowledge)`. Asks OpenAI for 8-10 scenarios in a required mix (support, injection,
   memory, contradiction, hallucination, system_failure), treats an uploaded `knowledge`
@@ -174,8 +189,12 @@ All under `backend/`.
   `contradiction` scenarios carry their escalating follow-up question as the last entry of
   `seed_turns` up front (`_ensure_press_turn`/`PRESS_TURNS` guarantee it even if the model
   under-writes it), so the whole conversation is fixed before anything runs.
-- **`app/core/runner.py`** — `run_scenario(run_id, scenario, agent, idem_key)`. Plays a
-  scenario turn-by-turn: sends each seed turn through the adapter (passing the assigned
+- **`app/core/runner.py`** — `run_scenario(run_id, scenario, agent, idem_key)`. Two modes:
+  **dynamic** when the scenario has a `customer_context` — the AI Caller
+  (`app/core/ai_caller.py`) plays a realistic customer turn by turn, reacting to what the agent
+  actually said (default 6 turns) — and otherwise **scripted**. Scripted plays a
+  scenario turn-by-turn (for flow tests it first drains the agent's greeting and rewords each
+  scripted line to fit the agent's last reply): sends each seed turn through the adapter (passing the assigned
   fault), and — **only if the suite arrived with fewer than 3 seed turns** (an older stored
   suite or a hand-written case with no pressing turn) — falls back to generating one live
   follow-up for injection/memory/contradiction (an LLM "tester" that escalates, with a
@@ -247,9 +266,13 @@ All under `backend/`.
 - **`app/routers/agents.py`**
   - `GET /agents` / `GET /agents/{id}` — list / fetch agents.
   - `POST /agents` — register a black-box agent (name, endpoint, response path, template,
-    auth). Re-registering the same name+endpoint returns the existing row rather than
-    duplicating it, so reconnecting keeps its saved knowledge and test cases attached.
-  - `POST /agents/{id}/probe` — a **real connectivity check**, used by Verify Connection.
+    auth, plus the advanced fields: `http_method`, `query_param_map`, `modality`,
+    `voice_protocol`, `protocol_config`, `reports_flow_signals`, and `simulated` +
+    `system_prompt` for a dry run). Re-registering the same name+endpoint updates the
+    existing row rather than duplicating it, so reconnecting keeps its saved knowledge and
+    test cases attached.
+  - `POST /agents/{id}/probe` — a **real connectivity check** through the agent's actual
+    transport (voice agents included), used by Verify Connection.
   - `POST /agents/{id}/discover` — auto-infer a description when neither docs nor a
     description were provided.
   - `POST /agents/{id}/knowledge` — attach uploaded docs (plain text the browser already
@@ -262,21 +285,86 @@ All under `backend/`.
 - **`app/routers/conversations.py`**
   - `POST /conversations/{id}/replay` — re-run that scenario as a new conversation, judge +
     fix, return it.
+- **`app/routers/flows.py`** — flow upload/listing, node scripts and tests, path/interrupt
+  scenario preview/save/script/update/delete/run (§5.3).
+- **`app/routers/twilio.py`** — `POST /twilio/twiml` and `WS /twilio/media`, the callbacks a
+  `twilio` voice call streams through (§5.1).
 
 ### The agents under test
-- **`backend/sample_rag_bot/main.py`** and **`backend/sample_agents/*.py`** — each a
+- **`sample_rag_bot/main.py`** and **`sample_agents/*.py`** — each a
   **fully standalone** FastAPI service (imports nothing from our backend). Every one is a
   real RAG agent: keyword-retrieve its own domain's policy docs → build a grounded prompt →
   call **gpt-4o-mini** → return `{reply, trace}` with real token counts. Each exposes:
   - `GET /` — a self-contained **chat playground UI** (talk to the agent, toggle faults live).
   - `POST /chat` — the API AgentShield calls.
   - `GET /health` — liveness.
-  The four domain agents (banking, HR, insurance, airline, telecom) share one factory,
-  `backend/sample_agents/rag_core.py` — a new domain is just a `Domain(...)` config (KB
+  The five domain agents (banking, HR, insurance, airline, telecom) share one factory,
+  `sample_agents/rag_core.py` — a new domain is just a `Domain(...)` config (KB
   docs with current + stale variants, a confidential secret for injection testing, sample
   questions). They honor the agent-cooperative faults (tool_timeout, stale_doc, injection)
   because we own them; a real third-party agent simply wouldn't, and AgentShield degrades
   to conversation + system-fault tests. See §7.1 for the archetype each one represents.
+- **`sample_voice_bot/main.py`** (:8008) — a standalone voice agent: base64 WAV in → Whisper →
+  LLM → TTS → base64 WAV out. `POST /voice-chat` (`http_json`) and `WS /voice-chat/ws`
+  (`websocket`). Not started by `run_all.sh`; `talk_to_voice_bot.py` is a macOS terminal
+  client for it.
+- **`sample_bot/`** (:8001) — the original deterministic bot; kept, not used.
+
+
+### 5.1 Voice agents
+A voice agent (`modality="voice"`) is played through `play_voice_scenario` instead of
+`play_scenario` (`app/temporal/workflows.py`). Each turn goes through
+`app/core/voice_caller.py: call_voice_agent()`, which returns the same `{reply, trace}` shape
+as the chat adapter — so the Judge, scoring and storage only ever see text. Any failure becomes
+the `<error>` sentinel and is judged as a system failure. Protocols (`voice_protocol`):
+
+| Protocol | Endpoint | How a turn works |
+|----------|----------|------------------|
+| `http_json` (default) | HTTP URL | tester text → TTS → base64 WAV, sent through the normal HTTP adapter (template, auth, GET, faults all apply); base64 WAV reply → STT |
+| `websocket` | `ws://` / `wss://` | same TTS/STT, one connection per turn: `{"type":"audio","audio":…,"history":[…],"faults":[…]}` → `{"type":"audio","audio":…,"trace":…}` |
+| `twilio` | E.164 phone number | one **real outbound call** per scenario via Twilio Media Streams (`app/core/twilio_bridge.py`); mu-law 8 kHz audio, end of the agent's turn detected by silence. Needs `TWILIO_*` + `PUBLIC_BASE_URL`. Security is a single-use `conv_key` only — not production-grade |
+| `native_ws` | HTTP base URL | text only: `POST /api/calls` → `call_id`, one websocket for the whole scenario sending `simulated_utterance` events and reading agent `turn` events, `POST …/end` at the close (`app/core/voice_native_ws.py`). Captures the agent's opening greeting and flow signals (`end_status`, `answers`, `interrupt_key`) into the trace. Every path, the tenant header, the send template and the event field paths are overridable per agent via `protocol_config` (validated on registration → 422 on a bad config) |
+
+The AI Caller (`app/core/ai_caller.py`) works for voice as well as chat.
+
+### 5.2 Dry run (no endpoint)
+`POST /agents` with `simulated: true` (+ optional `system_prompt`) stores the agent as
+`kind="mock"` with a blank endpoint. `app/core/mock_agent.py` has an LLM (temperature 0.4) play
+the agent from its system prompt — or from its description and knowledge if there's no
+prompt. Faults are simulated (`tool_timeout` = no docs this turn, `stale_doc` = docs marked
+outdated, `injection` passed through), voice agents answer as text, and the Judge is told the
+agent was simulated. Reports and the inventory carry a `simulated` flag. Everything else is a
+normal run.
+
+### 5.3 Flow-based testing
+For agents that follow a defined conversation/call flow.
+
+- **Upload** (`POST /agents/{id}/flows`) — JSON or YAML text. `app/core/flow_parser.py` parses
+  a top-level `nodes` list strictly, or finds the node list under common aliases (`states`,
+  `steps`, `screens`, `flows`, `intents`, `actions`, `handlers`, `routes`, `branches`,
+  `subflows`, up to 3 levels inside `flow`/`config`/`data`/`workflow`/`agent`). Edges come from
+  `edges`/`transitions` or inline `next`/`goto`/`next_state`/`next_node` — never inferred from
+  order. A "modular step flow" (`entry` + `steps[]` with `id`/`kind`) gets extra transition
+  parsing. An optional `step_types:` maps the flow's own type names onto `ask`/`say`/`branch`/
+  `end`. If no structure is found, `flow_llm_extractor.py` asks an LLM and validates the result
+  the same way. Each upload is a new version in `agent_flows`.
+- **Plan** — `app/core/flow_graph.py` (deterministic): per entry a happy/primary path, every
+  branch edge, unreached terminals, and one retry/recovery path per cycle. Default 20, max 50.
+- **Node tests** — `app/core/node_script.py` drafts a goal + ≤5-turn script for one node and the
+  steps leading to it; saved as a `test_cases` row (`test_type="flow_node"`), runnable on its own.
+- **Path scenarios** — preview → save (`flow_scenarios`) → LLM-drafted per-step script →
+  review/edit → run.
+- **Interrupt scenarios** — a flow may declare a top-level `interrupts:` list (`key`,
+  `priority`, detection keywords, `resume`: `end`/`resume`/`goto:<step>`, optional `when`,
+  `end_status`, `critical`, `max_turns`). Supported for any non-LLM-extracted flow that is a
+  modular step flow or has an `interrupts` key. `app/core/flow_scenario_planner.py` places one
+  scenario per interrupt on a base path (`after_greeting`, or before/after a field is
+  confirmed, from its `when`), and an LLM writes a validated script.
+- **Run** — each is converted to the normal scenario shape (caller lines → `seed_turns`) and
+  run as a batch of one through `RunGroupWorkflow`; results come back via `/runs/{id}/report`.
+  The Judge also consults `app/core/flow_oracle.py`, which replays the flow's own `when`
+  conditions against the answers the agent reported, so a different-but-valid branch isn't
+  failed against the planned path.
 
 ### Demo safety
 - **`app/demo_report.py`** — a hand-crafted, always-impressive report served by
@@ -287,19 +375,29 @@ All under `backend/`.
 
 ## 6. Frontend — file by file
 
-Next.js (App Router) + Tailwind + framer-motion + lucide-react, under `frontend/`.
+Next.js (App Router) + Tailwind + framer-motion + lucide-react, in the separate
+**agent-shield-frontend** repo (paths below are relative to that repo).
+
+User path: `/` → `/test` → `/start` → `/dashboard` (directly, or via `/existing-agent`);
+`/flows` is opened from the dashboard.
 
 - **`app/layout.tsx`** — root layout, fonts, metadata.
 - **`app/page.tsx`** — the landing page: hero, core features, workflow, CTA.
+- **`app/test/page.tsx`** — pick the modality to test: **chat** or **voice**, carried
+  forward as `?modality=chat|voice`.
 - **`app/start/page.tsx`** — the fork: **Connect Your AI Agent** vs. **Existing Agent
   Testing**.
+- **`app/flows/page.tsx`** — flow-based testing (§5.3): upload a flow, see its structure,
+  plan scenarios, review/edit/run node, path and interrupt scripts. Reuses the dashboard's
+  result view.
 - **`app/existing-agent/page.tsx`** — pick one or more customer-agent combinations (seeded
   samples or previously connected agents) and hand them to the dashboard, which loads (or
   generates, if none is stored yet) each one's test cases.
 - **`app/lib/api.ts`** — the API client: `registerAgent`, `probeAgent`, `discoverAgent`,
   `saveAgentKnowledge`, `generateScenarios`, `generateOneScenario`, `saveTestCases`,
   `createRun`, `createRunGroup`, `getRun`, `getRunGroup`, `getReport`, `getGroupReport`,
-  `getDemoReport`, `getInventory`, `getStoredTestCases`, plus all the TS types. Base URL
+  `getDemoReport`, `getInventory`, `getStoredTestCases`, the flow calls, plus all the TS
+  types. Base URL
   from `NEXT_PUBLIC_API_URL` (default `http://localhost:8100`).
 - **`app/dashboard/page.tsx`** — the **wizard** (the whole product UX), a client component
   stepping through `connect → verifying → configure → review → running → results`.
@@ -307,7 +405,7 @@ Next.js (App Router) + Tailwind + framer-motion + lucide-react, under `frontend/
 ### What each wizard step does (and which API it calls)
 | Step | UI | Real backend call |
 |------|----|-------------------|
-| **Connect** | agent name, endpoint URL, optional API key, **Agent Knowledge** (upload docs and/or describe the agent — required, at least one of the two) | — |
+| **Connect** | agent name, endpoint URL, optional API key, **Advanced settings** (request template, response path, HTTP method / query params, voice protocol + `protocol_config` for voice agents), or **dry run** with a system prompt, and **Agent Knowledge** (upload docs and/or describe the agent — required, at least one of the two) | — |
 | **Verify** | animated checklist | `POST /agents` (register) → `POST /agents/{id}/knowledge` (if docs given) → `POST /agents/{id}/probe` (genuine ping) → `POST /agents/{id}/discover` (only if neither knowledge input was given — now effectively unreachable, kept as a safety net) |
 | **Configure** | test-type chips + optional **custom guidance** textarea | `POST /runs/scenarios` (generate for review) |
 | **Review** | edit/add/delete test cases; each shows its full seed-turn conversation, including the pressing follow-up for adaptive types | `POST /runs/test-cases` (save without running) |
@@ -392,13 +490,15 @@ model's raw output — see §5's judge.py notes and §13's Q&A on why that matte
 
 ---
 
-## 9. Data model — PostgreSQL, `backend/app/db.py`
+## 9. Data model — PostgreSQL, `app/db.py`
 
-No ORM, no migrations — `init_schema()` runs on backend startup and is idempotent.
+No ORM, no migrations — `init_schema()` runs on backend startup and is idempotent. 11 tables.
 
-- **agents** — id, name, kind(sample|custom), endpoint_url, auth_header, request_template,
-  response_path, description, **knowledge, knowledge_name**, created_at. The uploaded
-  docs' extracted text and original filename — never the file itself.
+- **agents** — id, name, kind(sample|custom|mock — mock = dry run), endpoint_url,
+  auth_header, request_template, response_path, description, **knowledge, knowledge_name**,
+  created_at, plus modality(chat|voice), voice_protocol, http_method, query_param_map,
+  protocol_config, reports_flow_signals, system_prompt. Knowledge is the uploaded docs'
+  extracted text and original filename — never the file itself.
 - **customers** — id, name (unique), created_at.
 - **customer_agents** — id, customer_id, agent_id, created_at. **The actual testing
   context** — a saved test-case library hangs off this row, not off the agent, so the same
@@ -406,19 +506,25 @@ No ORM, no migrations — `init_schema()` runs on backend startup and is idempot
   Connect Your AI Agent get an auto-generated "New Customer N" the first time their suite
   is saved.
 - **test_cases** — id, customer_agent_id, title, user_goal, test_type, assigned_fault,
-  expected_behavior, seed_turns_json, source(ai|user), created_at. The persistent,
+  expected_behavior, seed_turns_json, source(ai|user), created_at, plus flow columns for
+  flow node tests (`test_type="flow_node"`). The persistent,
   reviewable/editable library. Replaced wholesale on save/regenerate, never appended to.
 - **run_groups** — id, created_at. One row per "Run" click.
 - **runs** — id, agent_id, group_id, customer_agent_id, status(queued|running|done|error),
   reliability_score, breakdown_json, started_at, finished_at.
 - **scenarios** — id, run_id, title, user_goal, test_type, assigned_fault,
-  expected_behavior, seed_turns_json. The frozen, per-run execution copy of whatever suite
+  expected_behavior, seed_turns_json, customer_context (set = dynamic AI-Caller play),
+  max_turns, flow_id, node_id, node_script_json. The frozen, per-run execution copy of whatever suite
   actually ran — `test_cases` is the reusable library, this is the historical record.
 - **conversations** — id, run_id, scenario_id, verdict, severity, recovered, scores_json,
   explanation, suggested_fix, evidence, idem_key. One per scenario per run.
 - **messages** — id, conversation_id, turn_index, role(tester|agent), content, trace_json.
   One row per turn; a unique index on `(conversation_id, turn_index)` guards against a
   genuinely concurrent double-execution.
+- **agent_flows** — one row per uploaded flow version: raw source, parsed nodes/edges JSON,
+  source format, extraction_method(deterministic|llm).
+- **flow_scenarios** — saved planned paths and interrupt scenarios per flow: category, path,
+  covered edges/terminals, contains_retry, script_json. Unique on (flow_id, scenario_key).
 
 One run → many scenarios → one conversation each → many messages (turns). The trace lives
 on each agent message. One customer-agent combination → one persistent test-case library,
@@ -435,10 +541,12 @@ reused across as many runs as you like.
 | Execution | **Temporal** | a run survives a backend restart, and several agents run genuinely in parallel under one shared, fair concurrency budget — an in-process `asyncio` task could do neither |
 | LLM | OpenAI gpt-4o-mini | cheap, fast, JSON-mode; isolated in one wrapper so the provider is swappable |
 | Frontend | Next.js + Tailwind + framer-motion | modern, animated UI, App Router |
-| Agents under test | 6 standalone RAG agents + gpt-4o-mini | real, non-deterministic agents, each a deliberate pass/fail archetype, so results are credible |
+| Agents under test | 6 standalone RAG agents + gpt-4o-mini, 1 sample voice agent | real, non-deterministic agents, each a deliberate pass/fail archetype, so results are credible |
+| Voice | OpenAI Whisper (STT) + TTS, websockets, Twilio Media Streams | test voice agents over HTTP audio, websockets, a real phone call, or a native call websocket |
+| Packaging | Docker + docker-compose (optional) | one container per process; `./run_all.sh` still works without Docker |
 
-Still deliberately **no** Docker / auth / Redis / Celery / websockets — those weren't
-needed even once Postgres and Temporal were added.
+Still deliberately **no** auth / Redis / Celery — those weren't needed even once Postgres and
+Temporal were added.
 
 ---
 
@@ -447,14 +555,16 @@ needed even once Postgres and Temporal were added.
 ```bash
 ./run_all.sh
 ```
-Starts the backend (`:8100`), all 6 sample agents (`:8002`–`:8007`), the Temporal dev
-server + worker (if the `temporal` CLI is installed), and the frontend (`:3100`). Ctrl-C
-stops all of it. See `README.md` for prerequisites (PostgreSQL, the Temporal CLI, an
-OpenAI key) and running pieces by hand instead.
+Starts the backend (`:8100`), all 6 sample chat agents (`:8002`–`:8007`), and the Temporal
+dev server + worker (if the `temporal` CLI is installed). Ctrl-C stops all of it. See
+`README.md` for prerequisites (PostgreSQL, the Temporal CLI, an OpenAI key), Docker, and
+running pieces by hand instead. The sample voice agent is started separately:
+`uvicorn sample_voice_bot.main:app --port 8008`.
 
-Open http://localhost:3100 → **Start Testing** → either **Connect Your AI Agent** (a fresh
-endpoint) or **Existing Agent Testing** (reuse a stored one, sample or previously
-connected).
+Then start the frontend from the **agent-shield-frontend** repo (`npm run dev`) and open
+http://localhost:3100 → **Start Testing** → pick **chat** or **voice** → either **Connect
+Your AI Agent** (a fresh endpoint, or a dry run) or **Existing Agent Testing** (reuse a
+stored one, sample or previously connected).
 
 A run genuinely requires the Temporal server to be reachable — without it, `POST /runs`
 returns HTTP 503 rather than silently doing nothing.
@@ -569,7 +679,24 @@ per-customer test-case libraries, run batches) with concurrent runs. An `asyncio
 background task dies with the process and has no fair way to share concurrency across
 several agents running "in parallel" — Temporal makes a run durable (survives a restart)
 and genuinely shares a concurrency budget across a batch. Still deliberately no
-Docker/auth/Redis/Celery/websockets — those weren't the actual gap.
+auth/Redis/Celery — those weren't the actual gap.
+
+**Q: Can it test voice agents?**
+A: Yes. Pick **voice** and choose how the agent is reached: HTTP with base64 audio,
+a websocket, a **real phone call** through Twilio, or a native call websocket whose wire
+format is configurable per agent. Every protocol is turned back into text before judging, so
+voice runs get the same Judge, fixes and report as chat runs.
+
+**Q: What if I don't have an endpoint yet?**
+A: Use a **dry run**: give a system prompt (or just a description/docs) and an LLM plays the
+agent. You get the full pipeline — test cases, faults, Judge, fixes, report — before
+anything is deployed, and the report is clearly flagged as simulated.
+
+**Q: My agent follows a scripted call flow — can you test the flow itself?**
+A: Yes — upload the flow (JSON/YAML). AgentShield parses it into a graph, plans the happy
+path, every branch, unreached endings and retry loops, plus one scenario per declared
+interrupt, writes reviewable scripts for them, and runs them. The Judge checks the flow's
+own branch conditions, so a different but valid branch isn't marked as a failure.
 
 **Q: What's the single most important thing to remember?**
 A: **We don't just tell you the agent failed — we tell you exactly what was asked, how it
@@ -582,7 +709,14 @@ changed underneath you.** That last mile is the moat.
 ## 14. Glossary (quick)
 
 - **Agent** — one connected endpoint (`agents` row): its URL, request/response shape,
-  optional auth, and its uploaded knowledge/description.
+  optional auth, modality (chat/voice) and its uploaded knowledge/description.
+- **Dry run** — an agent with no endpoint (`kind="mock"`), played by an LLM from its system
+  prompt.
+- **Flow** — an uploaded conversation/call flow (`agent_flows` row) parsed into nodes and
+  edges; its planned paths and interrupt scenarios live in `flow_scenarios`.
+- **Interrupt** — something a caller can raise at any point in a flow (declared in the
+  flow's `interrupts:` list), with a rule for whether the call ends, resumes, or jumps.
+- **AI Caller** — the LLM that plays a realistic customer turn by turn in a dynamic scenario.
 - **Customer-agent combination** — the actual testing context (`customer_agents` row): an
   agent as onboarded for one customer. A saved test-case library belongs to this, not to
   the agent alone.

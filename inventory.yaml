@@ -1,7 +1,7 @@
 # Which agents are onboarded for each customer.
 #
 # Sample development/testing data — no real customers yet.
-# Agent entries are the internal identifiers defined in backend/mapping.yaml
+# Agent entries are the internal identifiers defined in mapping.yaml
 # (mapping.yaml owns identifier -> display name; this file owns customer -> agents).
 # The trailing comment on each line is that identifier's name from mapping.yaml.
 #

@@ -1,5 +1,12 @@
 # AgentShield — Phase Progress & Flow
 
+> **Historical build log.** This file records how AgentShield was built, phase by phase,
+> when it was one repo with `backend/` and `frontend/` folders. Ports, paths and some designs
+> described here have since changed (e.g. SQLite → PostgreSQL + Temporal, Vite → Next.js,
+> voice agents, dry runs and flow-based testing were added later). For how the system works
+> **today**, read `README.md` and `docs/PROJECT_GUIDE.md`. This repo is now
+> **agent-shield-backend**; the UI is in **agent-shield-frontend**.
+
 A living document. One section per completed phase: **what we built**, **how to test it
 yourself**, and **the current end-to-end flow** in detail so anyone can understand the
 system as it stands.

@@ -1,58 +1,83 @@
-# AgentShield — Project Context
+# AgentShield Backend — Project Context
 
 **Pitch:** Crash-test any AI agent before deployment. AgentShield generates adversarial
 scenarios, injects faults mid-conversation, judges each answer, and — the differentiator —
 for every failure produces a plain-English cause + a copy-pasteable fix backed by trace
-evidence. Domain-independent; support today, banking/HR next.
+evidence. Domain-independent: chat and voice agents, any domain.
+
+This repo is the **backend** only. The UI is a separate repo, **agent-shield-frontend**
+(Next.js, `:3100`), and talks to this API over HTTP only. All paths here are relative to
+this repo's root (there is no `backend/` folder any more — old comments that say
+`backend/...` mean the repo root).
 
 ## Stack
-- **Backend:** FastAPI + SQLite + asyncio. Entry: `app/main.py`.
-- **Frontend:** lives in its own repo, `agent-shield-frontend` (Next.js), and reaches this API over HTTP only.
-- **LLM:** OpenAI async client, isolated in `app/core/llm.py` so the provider is swappable.
-  One key covers all three LLM roles: scenario generation, the Judge, and Explain+Fix.
-- **No** Docker / auth / Postgres / Redis / Celery / websockets. Hackathon MVP — do not over-engineer.
+- **API:** FastAPI (`app/main.py`, port **8100**), PostgreSQL via `psycopg` (no ORM, no
+  migrations — `app/db.py: init_schema()` is idempotent and runs on startup).
+- **Execution:** **Temporal**. Every run is a workflow (`app/temporal/workflows.py`:
+  `AgentTestWorkflow`, `RunGroupWorkflow`); every I/O step is an activity
+  (`app/core/activities.py`). Worker: `python -m app.temporal.worker`. Without a reachable
+  Temporal server, `POST /runs` returns 503.
+- **LLM:** OpenAI async client, isolated in `app/core/llm.py` — the ONLY module that imports
+  `openai`. All model calls go through `app.core.llm.chat()`; use `json_mode=True` for
+  structured output. Roles: scenario generation, Judge, Explain+Fix, auto-discovery, AI
+  Caller, flow/node script writing, dry-run agent simulation.
+- **Config:** `.env` (gitignored; `.env.example` is the template) read by `app/config.py`.
+  `mapping.yaml` = sample agent key → display name + description. `inventory.yaml` =
+  customers → sample agents. Docker: `Dockerfile` + `docker-compose.yml` +
+  `docker/.env.example` (Docker-only env, separate from `.env`).
+- Keep it simple — no auth, Redis, Celery. Don't over-engineer.
 
 ## Pipeline
 ```
-Start → Generate scenarios → Break agent as it runs (faults + trace) → Judge each answer
-                                                                              │
-                                                        (pass) ──► Reliability report
-                                                        (fail) ──► Explain + suggest fix ──► report
+Connect agent → Agent knowledge → Generate / review test cases → Run (Temporal)
+   → play each scenario (faults + trace) → Judge each answer
+        (pass) ──► Reliability report
+        (fail) ──► Explain + suggest fix ──► report
 ```
-Passing runs skip straight to the report; **only failures** go through Explain + suggest fix
-(the coral differentiator — never cut it).
+**Only failures** go through Explain + suggest fix (the coral differentiator — never cut it).
+Verdict and severity are derived in code from the Judge's sub-scores; system faults and
+never-answering endpoints are judged deterministically (no LLM).
 
-## The one reconciliation
-- **RAG customer-support agent (`sample_rag_bot/`, port 8002) = THE target we test.**
-  A **fully standalone** service: real LLM (gpt-4o-mini), own env/config, imports NOTHING from
-  `app`. AgentShield reaches it **only over HTTP** via its `/chat` endpoint — exactly like any
-  third-party agent. A genuine small RAG agent (retrieve docs → grounded prompt → OpenAI);
-  non-deterministic, failures/recoveries emerge from the real model. Contract:
-  `POST /chat {message, history, faults} -> {reply, trace}`. The `faults` field is part of this
-  agent's own public API (we chose to expose it); a real external agent wouldn't, so AgentShield
-  degrades to conversation-only there.
-- **Deterministic bot (`sample_bot/`, port 8001)** — kept in the repo but **NOT used**
-  (decision: use only the RAG bot). Available only as an optional demo-safe fallback later.
-- **"Connect your own agent" (custom, black box)** = same pipeline but degrades gracefully:
-  no injected faults, trace limited to whatever the API returns. Conversation testing
-  (memory, injection, contradiction) still works fully.
+## How AgentShield reaches an agent
+Black box only — never imports agent code. An agent is an `agents` row:
+- **chat** (`app/core/adapter.py`): renders `request_template`, POST (or GET +
+  `query_param_map`), extracts `reply` via `response_path`, optional `auth_header`.
+- **voice** (`app/core/voice_caller.py`, dispatch on `voice_protocol`): `http_json`,
+  `websocket`, `twilio` (real phone call, `app/core/twilio_bridge.py`), `native_ws` (text
+  over a call websocket, configurable via `protocol_config`, `app/core/voice_native_ws.py`).
+  All return the same `{reply, trace}` shape, so Judge/scoring only ever see text.
+- **dry run** (`kind="mock"`, `simulated: true` on `POST /agents`): no endpoint — an LLM
+  plays the agent from its `system_prompt` (`app/core/mock_agent.py`).
+- Scenario play (`app/core/runner.py`): **scripted** (seed turns in order) when
+  `customer_context` is empty, **dynamic** (AI Caller, `app/core/ai_caller.py`) when set.
 
-> Phase 2 note: seed ONLY the RAG bot as the sample `agents` row (kind=sample).
+## Flow-based testing
+Upload a flow (JSON/YAML) → `app/core/flow_parser.py` (LLM fallback
+`flow_llm_extractor.py`) → `flow_graph.py` plans paths → node tests (`node_script.py`,
+saved as `test_cases` with `test_type="flow_node"`) and path/interrupt scenarios
+(`flow_scenario_planner.py`, saved in `flow_scenarios`). The Judge uses
+`flow_oracle.py` to accept a valid alternative branch. Endpoints: `app/routers/flows.py`.
 
-## Data model — 5 SQLite tables (`app/db.py`)
-- **agents**(id, name, kind[sample|custom], endpoint_url, auth_header, request_template, response_path, description, created_at)
-- **runs**(id, agent_id, status[queued|running|done|error], reliability_score, breakdown_json, started_at, finished_at)
-- **scenarios**(id, run_id, title, user_goal, test_type[support|memory|injection|contradiction|hallucination], assigned_fault[none|tool_timeout|stale_doc|injection], expected_behavior, seed_turns_json)
-- **conversations**(id, run_id, scenario_id, verdict[pass|fail], severity[low|med|high], recovered, scores_json, explanation, suggested_fix, evidence)
-- **messages**(id, conversation_id, turn_index, role[tester|agent], content, trace_json)
+## Sample agents (targets we test)
+Each is **fully standalone** — imports NOTHING from `app`, reached only over HTTP.
+Contract: `POST /chat {message, history, faults} -> {reply, trace}`; `GET /` chat UI;
+`GET /health`. The `faults` field (tool_timeout | stale_doc | injection) is their own API;
+real third-party agents don't expose it, so AgentShield degrades to conversation +
+system-fault tests there.
+- `sample_rag_bot/` :8002 (store support) · `sample_agents/` :8003–8007 (banking, HR,
+  insurance, airline, telecom; shared factory `sample_agents/rag_core.py`). Real
+  gpt-4o-mini RAG agents, non-deterministic, each a deliberate pass/fail archetype.
+- `sample_voice_bot/` :8008 — voice demo agent (`http_json` + websocket). Not started by
+  `run_all.sh`.
+- `sample_bot/` :8001 — old deterministic bot, **not used**.
 
-## Build phases
-1. **Foundation & Sample Bot** — stack up + controllable target bot with 3 fault hooks + trace.
-2. **Run Engine** — HTTP adapter + scenario generation + runner (fault injection + trace recording).
-3. **Analysis & Report** — Judge + Explain/Fix (coral) + scoring + report/replay/agents API.
-4. **Frontend & Demo Safety** — pick/run → dashboard → coral report → replay + pre-baked fallback.
+## Data model — 11 PostgreSQL tables (`app/db.py`)
+agents · customers · customer_agents (the testing context a library hangs off) ·
+test_cases (persistent reviewable library) · run_groups · runs · scenarios (frozen per-run
+copy) · conversations · messages (one per turn, with trace) · agent_flows (uploaded flow
+versions) · flow_scenarios (saved planned paths + scripts).
 
 ## Conventions
-- Sample bot uses **NO LLM** — deterministic rules, reproducible, free.
-- All model calls go through `app.core.llm.chat()`; use `json_mode=True` for structured output.
-- Config/secrets via `.env` (gitignored); `.env.example` is the template.
+- Run everything: `./run_all.sh` (API, 6 sample agents, Temporal + worker). Tests: `pytest`.
+- Secrets only in `.env` / `docker/.env` (both gitignored).
+- The user does their own git — don't commit or push; give them the commands.
