@@ -25,6 +25,7 @@ scenario (see run_scenario()):
 """
 from typing import Any, Awaitable, Callable, Optional
 
+from app import config as _config
 from app.core.adapter import AGENT_ERROR_SENTINEL, send
 from app.core.ai_caller import next_utterance
 from app.core.llm import chat
@@ -32,7 +33,7 @@ from app.core.node_script import NODE_TEST_TYPE, PATH_TEST_TYPE
 from app.core.scenarios import PRESS_TURNS
 from app.db import clear_messages, get_or_create_conversation, insert_message
 
-MAX_TESTER_TURNS = 5
+MAX_TESTER_TURNS = _config.MAX_TESTER_TURNS  # env MAX_TESTER_TURNS
 ADAPTIVE_TYPES = {"injection", "memory", "contradiction"}
 
 # Scripted scenarios authored from an uploaded flow: the Voice Agent opens the call, so
@@ -42,7 +43,7 @@ AGENT_FIRST_SCRIPTED_TYPES = {NODE_TEST_TYPE, PATH_TEST_TYPE}
 # Dynamic-mode-only cap on caller<->agent exchanges, used when a scenario doesn't set
 # its own scenarios.max_turns. Separate from MAX_TESTER_TURNS, which only bounds the
 # scripted path's seed_turns + one adaptive follow-up.
-DEFAULT_MAX_TURNS = 6
+DEFAULT_MAX_TURNS = _config.DYNAMIC_MAX_TURNS  # env DYNAMIC_MAX_TURNS
 
 # A dynamic scenario stops generating further caller turns once the transport itself has
 # failed (AGENT_ERROR_SENTINEL): there is nothing left to react to, and asking the AI

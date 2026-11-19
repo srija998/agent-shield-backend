@@ -69,6 +69,8 @@ from typing import Any, Optional
 import httpx
 import websockets
 
+from app import config as _config
+
 from app.core.adapter import (
     AGENT_ERROR_SENTINEL,
     DEFAULT_TIMEOUT_S,
@@ -87,10 +89,10 @@ from app.core.adapter import (
 #                    real time, so audio still arriving means it is still talking)
 #   SPEAKING_MAX_S — while the target itself reports speaking, at most this long
 #   MAX_OUTPUT_S   — never wait longer than this after the first turn, whatever arrives
-SETTLE_S = 4.0
-AUDIO_QUIET_S = 1.0
+SETTLE_S = _config.NATIVE_WS_SETTLE_S  # env NATIVE_WS_SETTLE_S
+AUDIO_QUIET_S = _config.NATIVE_WS_AUDIO_QUIET_S  # env NATIVE_WS_AUDIO_QUIET_S
 SPEAKING_MAX_S = DEFAULT_TIMEOUT_S
-MAX_OUTPUT_S = 120.0
+MAX_OUTPUT_S = _config.NATIVE_WS_MAX_OUTPUT_S  # env NATIVE_WS_MAX_OUTPUT_S
 
 
 # The wire format this transport speaks. An agent's `protocol_config` (a JSON object)

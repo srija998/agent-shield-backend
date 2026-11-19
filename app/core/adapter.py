@@ -5,10 +5,13 @@ auth_header), render the request, POST it, and pull `reply` + `trace` back out. 
 imports the agent's code — everything goes over HTTP. Errors degrade gracefully so one
 bad turn can't crash a run.
 """
+import logging
 import json
 from typing import Any, Optional
 
 import httpx
+
+from app import config as _config
 
 from app.config import (
     AGENT_DESCRIPTIONS,
@@ -27,6 +30,8 @@ from app.db import (
     insert_agent,
     update_agent_description,
 )
+
+log = logging.getLogger(__name__)
 
 # The reply a turn gets when the agent produced no usable reply — connection refused, bad
 # status, timeout, unparseable body, or a failed voice transport. It is not agent output:
@@ -49,7 +54,7 @@ DEFAULT_QUERY_PARAM_MAP = {"message": "message", "history": "history", "faults":
 # Internal identifier of the sample RAG agent — matches its /health "service" value and
 # its key in mapping.yaml.
 SAMPLE_RAG_BOT_KEY = "sample_rag_bot"
-DEFAULT_TIMEOUT_S = 30.0
+DEFAULT_TIMEOUT_S = _config.AGENT_TIMEOUT_S  # env AGENT_TIMEOUT_S
 
 # Agent-cooperative faults (only our sample RAG agent honors these — they travel in the
 # request body and the agent decides how to behave).
@@ -240,5 +245,5 @@ def seed_inventory() -> int:
             )
             get_or_create_customer_agent(customer_id, agent_id)
             pairs += 1
-    print(f"[db] inventory seeded: {pairs} customer-agent combinations")
+    log.info("inventory seeded: %d customer-agent combinations", pairs)
     return pairs

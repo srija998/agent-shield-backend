@@ -45,9 +45,11 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
+from app import config as _config
+
 MAX_REVISITS_PER_NODE = 1
-DEFAULT_MAX_SCENARIOS = 20
-HARD_MAX_SCENARIOS = 50
+DEFAULT_MAX_SCENARIOS = _config.FLOW_DEFAULT_MAX_SCENARIOS  # env FLOW_DEFAULT_MAX_SCENARIOS
+HARD_MAX_SCENARIOS = _config.FLOW_HARD_MAX_SCENARIOS  # env FLOW_HARD_MAX_SCENARIOS
 
 # Categories a candidate can carry. Informational only — nothing downstream branches
 # on them yet.

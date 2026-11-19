@@ -26,7 +26,11 @@ this repo's root (there is no `backend/` folder any more — old comments that s
   `openai`. All model calls go through `app.core.llm.chat()`; use `json_mode=True` for
   structured output. Roles: scenario generation, Judge, Explain+Fix, auto-discovery, AI
   Caller, flow/node script writing, dry-run agent simulation.
-- **Config:** `.env` (gitignored; `.env.example` is the template) read by `app/config.py`.
+- **Config:** environment variables only, all read in `app/config.py` (`.env` locally,
+  gitignored; `.env.example` documents every one). **Never hardcode** URLs, origins,
+  timeouts or limits — add an env var with a local default there. Probes: `/health`
+  (liveness), `/ready` (DB migrated + Temporal reachable). Logging: `logging` (no `print`),
+  `LOG_LEVEL` / `LOG_FORMAT`.
   `mapping.yaml` = sample agent key → display name + description. `inventory.yaml` =
   customers → sample agents. Docker: `Dockerfile` + `docker-compose.yml` +
   `docker/.env.example` (Docker-only env, separate from `.env`).

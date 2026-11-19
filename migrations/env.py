@@ -11,9 +11,10 @@ app already depends on.
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import create_engine, pool
+from sqlalchemy import text
 
-from app.db_migrations import sqlalchemy_url
+from app.config import DB_SCHEMA
+from app.db_migrations import make_engine, sqlalchemy_url
 
 config = context.config
 
@@ -37,15 +38,28 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        version_table_schema=DB_SCHEMA,
     )
     with context.begin_transaction():
+        if DB_SCHEMA != "public":
+            context.execute(f"CREATE SCHEMA IF NOT EXISTS {DB_SCHEMA}")
+        context.execute(f"SET search_path TO {DB_SCHEMA}")
         context.run_migrations()
 
 
 def run_migrations_online() -> None:
-    connectable = create_engine(_url(), poolclass=pool.NullPool)
+    # Every connection uses DB_SCHEMA as its search_path, so the migrations' unqualified
+    # table names land in that schema; alembic_version is kept there too.
+    connectable = make_engine(_url())
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+        if DB_SCHEMA != "public":
+            connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {DB_SCHEMA}"))
+            connection.commit()
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            version_table_schema=DB_SCHEMA,
+        )
         with context.begin_transaction():
             context.run_migrations()
 

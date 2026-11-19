@@ -18,6 +18,7 @@ it is what lets these three functions become Temporal Workflows later without th
 control flow changing, and it keeps the decisions about *when* work runs (and what
 happens when it fails) in one readable place.
 """
+import logging
 import asyncio
 from typing import Awaitable, Callable, Iterable, TypeVar
 
@@ -36,6 +37,8 @@ from app.core.activities import (
     prepare_scenarios,
     replay_scenario,
 )
+
+log = logging.getLogger(__name__)
 
 # Two levels of bounded concurrency, both process-wide.
 #
@@ -72,7 +75,7 @@ async def _fan_out(
             try:
                 await work(item)
             except Exception as e:
-                print(f"[orchestrator] {describe(item)} failed: {e}")
+                log.warning("%s failed: %s", describe(item), e)
 
     await asyncio.gather(*(_one(i) for i in items))
 
@@ -131,7 +134,7 @@ async def start_run(
         # 6) Score + finalize.
         finalize_run(run_id)
     except Exception as e:
-        print(f"[orchestrator] run {run_id} errored: {e}")
+        log.error("run %s errored: %s", run_id, e)
         fail_run(run_id)
 
 
@@ -167,7 +170,7 @@ async def start_run_group(
             except Exception as e:
                 # start_run already swallows its own failures; this is the last resort
                 # so one dead agent cannot leave the batch hanging in "running".
-                print(f"[orchestrator] run {run_id} in group crashed: {e}")
+                log.error("run %s in group crashed: %s", run_id, e)
                 fail_run(run_id)
 
     await asyncio.gather(*(_one(t) for t in targets))

@@ -68,6 +68,7 @@ from typing import Any, Optional
 from twilio.rest import Client as TwilioClient
 from twilio.twiml.voice_response import Connect, Stream, VoiceResponse
 
+from app import config as _config
 from app.config import PUBLIC_BASE_URL, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER
 from app.core.adapter import AGENT_ERROR_SENTINEL
 from app.core.llm import speech_to_text, text_to_speech
@@ -83,13 +84,13 @@ SEND_PACING_S = FRAME_MS / 1000.0            # real-time pacing between outbound
 # threshold over decoded PCM16, not silence-vs-no-frames. Both constants would need
 # real tuning against a real phone line before this is anything but a POC.
 SILENCE_RMS_THRESHOLD = 400                  # rough |PCM16| magnitude
-SILENCE_DURATION_S = 1.5                     # how long "quiet" must persist to end a turn
-MAX_LISTEN_S = 20.0                          # hard safety cap regardless of silence
+SILENCE_DURATION_S = _config.TWILIO_SILENCE_DURATION_S                     # how long "quiet" must persist to end a turn
+MAX_LISTEN_S = _config.TWILIO_MAX_LISTEN_S                          # hard safety cap regardless of silence
 
 # Bounds the WHOLE call: ring + answer + webhook + stream-connect + speak + listen.
 # Generous relative to http_json/websocket's 30s, because a real phone call's
 # ring/answer alone can take several seconds before any of our own logic even starts.
-CALL_TIMEOUT_S = 60.0
+CALL_TIMEOUT_S = _config.TWILIO_CALL_TIMEOUT_S  # env TWILIO_CALL_TIMEOUT_S
 
 _PHONE_RE = re.compile(r"^\+[1-9]\d{7,14}$")  # loose E.164 check
 

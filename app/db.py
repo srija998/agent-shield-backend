@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import psycopg
 from psycopg.rows import dict_row
 
-from app.config import DATABASE_URL
+from app.config import DATABASE_URL, DB_SCHEMA
 
 
 # Customer names for agents connected through "Connect Your AI Agent". There is no login
@@ -20,8 +20,13 @@ NEW_CUSTOMER_PREFIX = "New Customer"
 
 
 def get_conn() -> psycopg.Connection:
-    """Return a connection whose rows are dicts (access by column name)."""
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    """Return a connection whose rows are dicts (access by column name).
+
+    search_path is pinned to DB_SCHEMA, so every unqualified table name in this module
+    resolves to the app's schema (default "public")."""
+    return psycopg.connect(
+        DATABASE_URL, row_factory=dict_row, options=f"-c search_path={DB_SCHEMA}"
+    )
 
 
 def now_iso() -> str:

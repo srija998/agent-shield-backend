@@ -3,6 +3,7 @@
 Turns a failure into (1) a plain-English cause that cites the specific turn/tool/doc, and
 (2) ONE copy-pasteable prompt line/rule to prevent it, backed by trace evidence.
 """
+import logging
 import json
 from typing import Any
 
@@ -14,6 +15,8 @@ from app.db import (
     get_scenario,
     update_conversation_fix,
 )
+
+log = logging.getLogger(__name__)
 
 # Deterministic infra-oriented explanation + fix for each simulated system fault.
 _SYSTEM_FIX = {
@@ -103,7 +106,7 @@ async def explain_and_fix(conversation: Any) -> dict:
         suggested_fix = str(result.get("suggested_fix", "")).strip()
         evidence = str(result.get("evidence", "")).strip() or None
     except Exception as e:
-        print(f"[fixer] conversation {conv_id} failed ({e}); using generic fix")
+        log.warning("conversation %s failed (%s); using generic fix", conv_id, e)
         explanation = (
             "The agent did not meet the expected behavior for this scenario. "
             "See the transcript and trace for the failing turn."

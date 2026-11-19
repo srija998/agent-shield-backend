@@ -19,6 +19,7 @@ pool — so a slow query never stalls the event loop that is polling Temporal an
 the awaitable LLM/HTTP activities. Had those been written `async def`, every query would
 have blocked the loop instead.
 """
+import logging
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
@@ -46,6 +47,10 @@ from app.temporal.health import (
 )
 from app.temporal.policies import ALL_ACTIVITIES, options_for
 from app.temporal.workflows import AgentTestWorkflow, RunGroupWorkflow
+
+from app.logging_config import configure_logging
+
+log = logging.getLogger(__name__)
 
 # The health check's own activities, kept apart from the real ones so it is obvious which
 # are disposable wiring checks.
@@ -86,10 +91,7 @@ async def main() -> None:
     _check_policies()
 
     client = await get_client()
-    print(
-        f"[worker] connected to {TEMPORAL_ADDRESS} (namespace={TEMPORAL_NAMESPACE})",
-        flush=True,
-    )
+    log.info("connected to %s (namespace=%s)", TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE)
 
     activities = [*ALL_ACTIVITIES, *HEALTH_ACTIVITIES]
     async_names, sync_names = _describe(activities)
@@ -126,30 +128,27 @@ async def main() -> None:
         activity_executor=activity_executor,
     )
 
-    print(
-        "[worker] workflows: " + ", ".join(w.__name__ for w in workflows)
-        + "  |  probes: " + ", ".join(w.__name__ for w in probe_workflows),
-        flush=True,
+    log.info(
+        "workflows: %s  |  probes: %s",
+        ", ".join(w.__name__ for w in workflows),
+        ", ".join(w.__name__ for w in probe_workflows),
     )
-    print(f"[worker] registered {len(activities)} activities", flush=True)
-    print(f"[worker]   async (event loop): {', '.join(sorted(async_names))}", flush=True)
-    print(f"[worker]   sync  (thread pool): {', '.join(sorted(sync_names))}", flush=True)
-    print(
-        "[worker] concurrency: "
-        f"{WORK_CONCURRENCY} activities (global load ceiling), "
-        f"{WORKFLOW_TASK_CONCURRENCY} workflow tasks (scheduling headroom), "
-        f"{AGENT_CONCURRENCY} agents per batch (set by the caller, enforced in the workflow)",
-        flush=True,
+    log.info("registered %d activities", len(activities))
+    log.info("  async (event loop): %s", ", ".join(sorted(async_names)))
+    log.info("  sync  (thread pool): %s", ", ".join(sorted(sync_names)))
+    log.info(
+        "concurrency: %d activities (global load ceiling), %d workflow tasks "
+        "(scheduling headroom), %d agents per batch (set by the caller, enforced in the "
+        "workflow)",
+        WORK_CONCURRENCY, WORKFLOW_TASK_CONCURRENCY, AGENT_CONCURRENCY,
     )
-    print(
-        f"[worker] polling task queue '{TEMPORAL_TASK_QUEUE}' — Ctrl-C to stop",
-        flush=True,
-    )
+    log.info("polling task queue %r — Ctrl-C to stop", TEMPORAL_TASK_QUEUE)
     await worker.run()
 
 
 if __name__ == "__main__":
+    configure_logging()
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n[worker] stopped", flush=True)
+        log.info("stopped")

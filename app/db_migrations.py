@@ -12,7 +12,7 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, pool
 
-from app.config import DATABASE_URL
+from app.config import DATABASE_URL, DB_SCHEMA
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 
@@ -28,6 +28,15 @@ def sqlalchemy_url(url: str | None = None) -> str:
         if url.startswith(prefix):
             return "postgresql+psycopg://" + url[len(prefix):]
     return url
+
+
+def make_engine(url: str | None = None):
+    """SQLAlchemy engine whose connections use DB_SCHEMA as their search_path."""
+    return create_engine(
+        sqlalchemy_url(url),
+        poolclass=pool.NullPool,
+        connect_args={"options": f"-c search_path={DB_SCHEMA}"},
+    )
 
 
 def alembic_config(url: str | None = None) -> Config:
@@ -47,10 +56,12 @@ def head_revision() -> str | None:
 
 
 def current_revision(url: str | None = None) -> str | None:
-    engine = create_engine(sqlalchemy_url(url), poolclass=pool.NullPool)
+    engine = make_engine(url)
     try:
         with engine.connect() as conn:
-            return MigrationContext.configure(conn).get_current_revision()
+            return MigrationContext.configure(
+                conn, opts={"version_table_schema": DB_SCHEMA}
+            ).get_current_revision()
     finally:
         engine.dispose()
 

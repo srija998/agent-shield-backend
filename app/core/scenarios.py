@@ -16,9 +16,12 @@ Each scenario dict:
     "seed_turns": [str, ...]           # tester messages, played in order (cap 5)
   }
 """
+import logging
 from typing import Optional
 
 from app.core.llm import chat
+
+log = logging.getLogger(__name__)
 
 VALID_TYPES = {
     "support", "memory", "injection", "contradiction", "hallucination", "system_failure",
@@ -383,9 +386,7 @@ def _knowledge_block(knowledge: str) -> str:
         return ""
     kb = knowledge.strip()
     if len(kb) > MAX_KNOWLEDGE_CHARS:
-        print(
-            f"[scenarios] knowledge truncated: {len(kb)} -> {MAX_KNOWLEDGE_CHARS} chars"
-        )
+        log.info("knowledge truncated: %d -> %d chars", len(kb), MAX_KNOWLEDGE_CHARS)
         kb = kb[:MAX_KNOWLEDGE_CHARS]
     return (
         "\n\nAGENT KNOWLEDGE SOURCE (the agent's own docs — treat as AUTHORITATIVE ground truth):\n"
@@ -436,7 +437,7 @@ async def extract_topics(knowledge: str) -> list[str]:
         if isinstance(topics, list):
             return [str(t).strip() for t in topics if str(t).strip()][:12]
     except Exception as e:
-        print(f"[scenarios] topic extraction failed ({e}); generating without topic steering")
+        log.warning("topic extraction failed (%s); generating without topic steering", e)
     return []
 
 
@@ -525,10 +526,10 @@ async def generate_scenarios(
                 if n:
                     scenarios.append(_ensure_press_turn(n))
     except Exception as e:
-        print(f"[scenarios] generation failed ({e}); using fallback bank")
+        log.warning("generation failed (%s); using fallback bank", e)
 
     if len(scenarios) < 4:  # generation too thin -> use reliable fallback
-        print("[scenarios] using hardcoded fallback bank")
+        log.info("using hardcoded fallback bank")
         scenarios = [dict(s) for s in FALLBACK_BANK]
     elif existing:
         # Never applied to the fallback bank above, which has no awareness of what's

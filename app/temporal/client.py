@@ -14,11 +14,48 @@ The connection is made lazily and then cached. Two deliberate consequences:
 import asyncio
 
 from temporalio.client import Client
+from temporalio.service import TLSConfig
 
-from app.config import TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE
+from app.config import (
+    TEMPORAL_ADDRESS,
+    TEMPORAL_API_KEY,
+    TEMPORAL_NAMESPACE,
+    TEMPORAL_TLS,
+    TEMPORAL_TLS_CA_PATH,
+    TEMPORAL_TLS_CERT_PATH,
+    TEMPORAL_TLS_KEY_PATH,
+    TEMPORAL_TLS_SERVER_NAME,
+)
 
 _client: Client | None = None
 _lock = asyncio.Lock()
+
+
+def _read(path: str) -> bytes | None:
+    if not path:
+        return None
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def tls_config() -> TLSConfig | bool:
+    """TLS settings from the TEMPORAL_* env vars (see app.config).
+
+    False (plain connection, e.g. a local dev server) unless TLS is asked for explicitly or
+    implied by an API key or a client certificate.
+    """
+    cert, key = _read(TEMPORAL_TLS_CERT_PATH), _read(TEMPORAL_TLS_KEY_PATH)
+    ca = _read(TEMPORAL_TLS_CA_PATH)
+    if not (TEMPORAL_TLS or TEMPORAL_API_KEY or cert or ca):
+        return False
+    if not (cert or ca or TEMPORAL_TLS_SERVER_NAME):
+        return True  # system CA bundle, default server name
+    return TLSConfig(
+        server_root_ca_cert=ca,
+        client_cert=cert,
+        client_private_key=key,
+        domain=TEMPORAL_TLS_SERVER_NAME or None,
+    )
 
 
 async def get_client() -> Client:
@@ -34,7 +71,10 @@ async def get_client() -> Client:
         # Re-check: another request may have connected while this one waited.
         if _client is None:
             _client = await Client.connect(
-                TEMPORAL_ADDRESS, namespace=TEMPORAL_NAMESPACE
+                TEMPORAL_ADDRESS,
+                namespace=TEMPORAL_NAMESPACE,
+                tls=tls_config(),
+                api_key=TEMPORAL_API_KEY or None,
             )
     return _client
 

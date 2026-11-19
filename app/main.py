@@ -1,19 +1,25 @@
-"""AgentShield backend entrypoint: FastAPI app + CORS + /health.
+"""AgentShield backend entrypoint: FastAPI app, CORS, and health/readiness probes."""
+import logging
 
-Routers are included as later phases add them (currently none).
-"""
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from app.config import CORS_ALLOWED_ORIGINS, SEED_SAMPLE_DATA
 from app.db_migrations import ensure_schema_current
+from app.logging_config import configure_logging
+
+configure_logging()
+log = logging.getLogger(__name__)
 
 app = FastAPI(title="AgentShield", version="0.1.0")
 
-# Wide-open CORS — this is a local hackathon MVP, no auth.
+# Allowed browser origins come from CORS_ALLOWED_ORIGINS (the frontend's URL). The
+# frontend sends no cookies, so credentials stay off — which also keeps "*" valid.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -21,21 +27,48 @@ app.add_middleware(
 
 @app.on_event("startup")
 def _startup() -> None:
-    # The schema is applied by `alembic upgrade head` (run_all.sh / docker-compose do it
-    # before starting the API). Refuse to start against an out-of-date database rather
-    # than fail later on a missing column.
+    # The schema is applied by `alembic upgrade head` (run_all.sh / docker-compose / a
+    # Kubernetes Job do it before starting the API). Refuse to start against an
+    # out-of-date database rather than fail later on a missing column.
     ensure_schema_current()
-    # Seed the sample RAG agent so runs can target agent_id immediately.
-    from app.core.adapter import seed_inventory, seed_sample_agent
+    if SEED_SAMPLE_DATA:
+        from app.core.adapter import seed_inventory, seed_sample_agent
 
-    seed_sample_agent()
-    # Customers + their agents from backend/inventory.yaml (after the sample agent).
-    seed_inventory()
+        # The sample RAG agent first, then customers + their agents from inventory.yaml.
+        seed_sample_agent()
+        seed_inventory()
+    else:
+        log.info("SEED_SAMPLE_DATA is off — skipping sample agents and demo customers")
 
 
 @app.get("/health")
 def health() -> dict:
+    """Liveness: the process is up and serving. Checks nothing else, on purpose — a
+    database or Temporal outage must not get every API pod restarted."""
     return {"ok": True}
+
+
+@app.get("/ready")
+async def ready() -> JSONResponse:
+    """Readiness: the database is reachable and migrated, and Temporal is reachable.
+    503 until both are true, so traffic is only sent to a pod that can serve it."""
+    from app.db_migrations import current_revision, head_revision
+    from app.temporal.client import get_client
+
+    checks: dict[str, str] = {}
+    try:
+        current, head = current_revision(), head_revision()
+        checks["database"] = "ok" if current == head else f"schema at {current}, expected {head}"
+    except Exception as e:  # noqa: BLE001 — report any failure as not ready
+        checks["database"] = f"error: {e.__class__.__name__}"
+    try:
+        await get_client()
+        checks["temporal"] = "ok"
+    except Exception as e:  # noqa: BLE001
+        checks["temporal"] = f"error: {e.__class__.__name__}"
+
+    ok = all(v == "ok" for v in checks.values())
+    return JSONResponse({"ok": ok, "checks": checks}, status_code=200 if ok else 503)
 
 
 from app.routers import agents, conversations, flows, inventory, runs, twilio  # noqa: E402

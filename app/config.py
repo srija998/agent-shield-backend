@@ -1,11 +1,42 @@
-"""Central config: load environment once, expose as simple module-level constants."""
+"""Central config: load environment once, expose as simple module-level constants.
+
+Every setting comes from an environment variable (in Kubernetes: a ConfigMap or Secret).
+The defaults are for running locally with run_all.sh; nothing here needs a code change to
+run somewhere else. `.env.example` documents every variable.
+"""
+import logging
 import os
+import re
 
 import yaml
 from dotenv import load_dotenv
 
-# Load backend/.env (next to this app package's parent dir). Safe if the file is missing.
+# Load .env from the working directory if there is one (local dev). Real environment
+# variables always win — load_dotenv never overrides them — and in a container there is
+# simply no .env file.
 load_dotenv()
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def env_list(name: str, default: str = "") -> list[str]:
+    """Comma-separated env var -> list of non-empty, trimmed items."""
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
+def env_float(name: str, default: float) -> float:
+    return float(os.getenv(name, str(default)))
+
+
+def env_int(name: str, default: int) -> int:
+    return int(os.getenv(name, str(default)))
 
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
 LLM_MODEL: str = os.getenv("LLM_MODEL", "gpt-4o-mini")
@@ -17,6 +48,30 @@ SAMPLE_RAG_BOT_URL: str = os.getenv("SAMPLE_RAG_BOT_URL", "http://localhost:8002
 DATABASE_URL: str = os.getenv(
     "DATABASE_URL", "postgresql://localhost:5432/agentshield"
 )
+# PostgreSQL schema the app's tables live in. "public" (the default) needs nothing set up;
+# any other name is created by the migrations if missing, and every connection — the app's
+# and Alembic's — uses it via search_path.
+DB_SCHEMA: str = os.getenv("DB_SCHEMA", "public")
+if not re.fullmatch(r"[a-z_][a-z0-9_]*", DB_SCHEMA):
+    raise ValueError(f"DB_SCHEMA must be a lowercase SQL identifier, got {DB_SCHEMA!r}")
+
+# --- HTTP API ----------------------------------------------------------------
+# Browser origins allowed to call the API (CORS), comma-separated — the frontend's URL(s),
+# e.g. "https://agentshield.example.com". "*" allows any origin (local experiments only).
+CORS_ALLOWED_ORIGINS: list[str] = env_list(
+    "CORS_ALLOWED_ORIGINS", "http://localhost:3100,http://127.0.0.1:3100"
+)
+
+# --- Logging -----------------------------------------------------------------
+LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
+# "text" (readable, default) or "json" (one JSON object per line, for log collectors).
+LOG_FORMAT: str = os.getenv("LOG_FORMAT", "text").lower()
+
+# --- Startup seeding ---------------------------------------------------------
+# On API startup, create the sample agents + demo customers from mapping.yaml /
+# inventory.yaml if they don't exist. Handy locally and for demos; set to false in an
+# environment where the sample agents aren't deployed.
+SEED_SAMPLE_DATA: bool = env_bool("SEED_SAMPLE_DATA", True)
 
 # Demo safety: cap scenarios per run so a live run finishes well under ~90s.
 MAX_SCENARIOS: int = int(os.getenv("MAX_SCENARIOS", "10"))
@@ -30,6 +85,19 @@ TEMPORAL_NAMESPACE: str = os.getenv("TEMPORAL_NAMESPACE", "default")
 # The queue a worker polls and a client targets. One queue for now; splitting it later
 # (e.g. cheap DB work vs. expensive LLM work) is a worker-config change, not a code one.
 TEMPORAL_TASK_QUEUE: str = os.getenv("TEMPORAL_TASK_QUEUE", "agentshield")
+# Securing the connection (all optional; leave unset for a local dev server):
+#   TEMPORAL_API_KEY          — Temporal Cloud API-key auth (implies TLS)
+#   TEMPORAL_TLS=true         — TLS using the system CA bundle
+#   TEMPORAL_TLS_CERT_PATH /  — mTLS client certificate + key (implies TLS), e.g. files
+#   TEMPORAL_TLS_KEY_PATH       mounted from a Kubernetes Secret
+#   TEMPORAL_TLS_CA_PATH      — custom CA for the server certificate
+#   TEMPORAL_TLS_SERVER_NAME  — override the expected server name (SNI)
+TEMPORAL_API_KEY: str = os.getenv("TEMPORAL_API_KEY", "")
+TEMPORAL_TLS: bool = env_bool("TEMPORAL_TLS", False)
+TEMPORAL_TLS_CERT_PATH: str = os.getenv("TEMPORAL_TLS_CERT_PATH", "")
+TEMPORAL_TLS_KEY_PATH: str = os.getenv("TEMPORAL_TLS_KEY_PATH", "")
+TEMPORAL_TLS_CA_PATH: str = os.getenv("TEMPORAL_TLS_CA_PATH", "")
+TEMPORAL_TLS_SERVER_NAME: str = os.getenv("TEMPORAL_TLS_SERVER_NAME", "")
 
 # --- Concurrency -------------------------------------------------------------
 # How many agents one batch crash-tests at the same time. Under Temporal this is passed
@@ -65,7 +133,7 @@ PRICE_PER_1K_TOKENS: float = float(os.getenv("PRICE_PER_1K_TOKENS", "0.0004"))
 # --- Voice (Phase 2B: AI Caller) ---------------------------------------------
 # STT/TTS models app.core.voice_caller uses to bridge a text scenario turn onto a real
 # voice-contract endpoint. Same OpenAI vendor as every other model call in this app —
-# no new provider. Defaults match backend/sample_voice_bot's own defaults.
+# no new provider. Defaults match sample_voice_bot's own defaults.
 VOICE_STT_MODEL: str = os.getenv("VOICE_STT_MODEL", "whisper-1")
 VOICE_TTS_MODEL: str = os.getenv("VOICE_TTS_MODEL", "tts-1")
 VOICE_TTS_VOICE: str = os.getenv("VOICE_TTS_VOICE", "alloy")
@@ -79,11 +147,33 @@ TWILIO_ACCOUNT_SID: str = os.getenv("TWILIO_ACCOUNT_SID", "")
 TWILIO_AUTH_TOKEN: str = os.getenv("TWILIO_AUTH_TOKEN", "")
 TWILIO_FROM_NUMBER: str = os.getenv("TWILIO_FROM_NUMBER", "")
 PUBLIC_BASE_URL: str = os.getenv("PUBLIC_BASE_URL", "")
+# Twilio turn-taking / call limits (seconds).
+TWILIO_CALL_TIMEOUT_S: float = env_float("TWILIO_CALL_TIMEOUT_S", 60.0)
+TWILIO_SILENCE_DURATION_S: float = env_float("TWILIO_SILENCE_DURATION_S", 1.5)
+TWILIO_MAX_LISTEN_S: float = env_float("TWILIO_MAX_LISTEN_S", 20.0)
 
-# --- Agent name mapping (backend/mapping.yaml) -------------------------------
+# --- Talking to the agent under test -----------------------------------------
+# Per-request timeout for every call to an agent (HTTP, websocket, native_ws), seconds.
+AGENT_TIMEOUT_S: float = env_float("AGENT_TIMEOUT_S", 30.0)
+# Scripted scenarios: max tester turns per conversation.
+MAX_TESTER_TURNS: int = env_int("MAX_TESTER_TURNS", 5)
+# Dynamic (AI Caller) scenarios: default max exchanges when a scenario doesn't set one.
+DYNAMIC_MAX_TURNS: int = env_int("DYNAMIC_MAX_TURNS", 6)
+# native_ws: how long the agent must be quiet before its reply counts as finished, and the
+# hard cap on one reply (seconds).
+NATIVE_WS_SETTLE_S: float = env_float("NATIVE_WS_SETTLE_S", 4.0)
+NATIVE_WS_AUDIO_QUIET_S: float = env_float("NATIVE_WS_AUDIO_QUIET_S", 1.0)
+NATIVE_WS_MAX_OUTPUT_S: float = env_float("NATIVE_WS_MAX_OUTPUT_S", 120.0)
+
+# --- Flow-based testing ------------------------------------------------------
+FLOW_DEFAULT_MAX_SCENARIOS: int = env_int("FLOW_DEFAULT_MAX_SCENARIOS", 20)
+FLOW_HARD_MAX_SCENARIOS: int = env_int("FLOW_HARD_MAX_SCENARIOS", 50)
+
+# --- Agent name mapping (mapping.yaml) -------------------------------
 # Maps the internal agent identifier used in the repo (Domain.key, or the module name
 # for the standalone sample_rag_bot) to the agent's actual / display name.
-MAPPING_PATH: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "mapping.yaml")
+# Override with MAPPING_PATH to load it from elsewhere (e.g. a mounted ConfigMap).
+MAPPING_PATH: str = os.getenv("MAPPING_PATH") or os.path.join(_REPO_ROOT, "mapping.yaml")
 
 
 def _load_mapping_section(section: str) -> dict[str, str]:
@@ -95,7 +185,9 @@ def _load_mapping_section(section: str) -> dict[str, str]:
         entries = data.get(section) or {}
         return {str(k): str(v) for k, v in entries.items()}
     except Exception as e:
-        print(f"[config] could not read '{section}' from {MAPPING_PATH} ({e}); it is empty")
+        logging.getLogger(__name__).warning(
+            "could not read %r from %s (%s); it is empty", section, MAPPING_PATH, e
+        )
         return {}
 
 
@@ -114,10 +206,11 @@ def agent_description(key: str) -> str:
     return AGENT_DESCRIPTIONS.get(key, f"Sample agent '{key}'.")
 
 
-# --- Customer inventory (backend/inventory.yaml) -----------------------------
+# --- Customer inventory (inventory.yaml) -----------------------------
 # Which agents are onboarded for each customer. Agent entries are the same internal
 # identifiers used as mapping.yaml keys, so display names come from AGENT_NAMES.
-INVENTORY_PATH: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "inventory.yaml")
+# Override with INVENTORY_PATH to load it from elsewhere (e.g. a mounted ConfigMap).
+INVENTORY_PATH: str = os.getenv("INVENTORY_PATH") or os.path.join(_REPO_ROOT, "inventory.yaml")
 
 
 def _load_inventory() -> list[dict]:
@@ -131,14 +224,16 @@ def _load_inventory() -> list[dict]:
             for c in customers
         ]
     except Exception as e:
-        print(f"[config] could not read {INVENTORY_PATH} ({e}); inventory is empty")
+        logging.getLogger(__name__).warning(
+            "could not read %s (%s); inventory is empty", INVENTORY_PATH, e
+        )
         return []
 
 
 INVENTORY: list[dict] = _load_inventory()
 
 
-# Where the sample agents from backend/sample_agents/ listen, keyed by the same internal
+# Where the sample agents from sample_agents/ listen, keyed by the same internal
 # identifier used in mapping.yaml / inventory.yaml. Used to seed their `agents` rows.
 SAMPLE_AGENT_URLS: dict[str, str] = {
     "banking_bot": os.getenv("BANKING_BOT_URL", "http://localhost:8003/chat"),

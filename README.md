@@ -321,14 +321,33 @@ and infers a description (`POST /agents/{id}/discover`, also run automatically).
 - `/twilio/twiml`, `WS /twilio/media` — Twilio callbacks for the `twilio` voice protocol.
 - `GET /health`.
 
-## Configuration (`.env`)
-See `.env.example` for every variable. The main ones: `OPENAI_API_KEY`, `LLM_MODEL`,
-`DATABASE_URL`, `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE`,
-`AGENT_CONCURRENCY` / `WORK_CONCURRENCY` / `WORKFLOW_TASK_CONCURRENCY`, `MAX_SCENARIOS`,
-`PRICE_PER_1K_TOKENS`, `RAG_MODEL`, the voice models (`VOICE_STT_MODEL`, `VOICE_TTS_MODEL`,
-`VOICE_TTS_VOICE`), the Twilio settings, and each sample agent's URL. `mapping.yaml` holds the
-sample agents' display names and descriptions; `inventory.yaml` says which customers own which
-sample agents.
+## Configuration (environment variables)
+Every setting is an environment variable — nothing environment-specific is hardcoded, so the
+same image runs locally, in Docker and in Kubernetes (ConfigMap for settings, Secret for keys).
+Locally they come from `.env`; `.env.example` documents **every** variable with its default.
+
+| Group | Variables |
+|-------|-----------|
+| Secrets | `OPENAI_API_KEY`, `DATABASE_URL`, `TEMPORAL_API_KEY`, `TWILIO_AUTH_TOKEN` |
+| Database | `DATABASE_URL`, `DB_SCHEMA` (default `public`; any other schema is created by the migrations) |
+| HTTP API | `CORS_ALLOWED_ORIGINS` — the frontend URL(s), comma-separated |
+| Temporal | `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_TASK_QUEUE`; TLS: `TEMPORAL_API_KEY` (Temporal Cloud), `TEMPORAL_TLS`, `TEMPORAL_TLS_CERT_PATH` / `_KEY_PATH` / `_CA_PATH`, `TEMPORAL_TLS_SERVER_NAME` |
+| LLM | `LLM_MODEL`, `RAG_MODEL`, `VOICE_STT_MODEL`, `VOICE_TTS_MODEL`, `VOICE_TTS_VOICE`, `OPENAI_BASE_URL` (proxy / compatible endpoint) |
+| Load & cost | `AGENT_CONCURRENCY`, `WORK_CONCURRENCY`, `WORKFLOW_TASK_CONCURRENCY`, `MAX_SCENARIOS`, `PRICE_PER_1K_TOKENS` |
+| Timeouts & limits | `AGENT_TIMEOUT_S`, `MAX_TESTER_TURNS`, `DYNAMIC_MAX_TURNS`, `NATIVE_WS_*`, `TWILIO_*_S`, `FLOW_DEFAULT_MAX_SCENARIOS`, `FLOW_HARD_MAX_SCENARIOS` |
+| Startup | `SEED_SAMPLE_DATA` (sample agents + demo customers; `false` where they aren't deployed), `MAPPING_PATH`, `INVENTORY_PATH` (e.g. a mounted ConfigMap) |
+| Logging | `LOG_LEVEL`, `LOG_FORMAT` (`text` or `json`) |
+| Sample agents / Twilio | `SAMPLE_RAG_BOT_URL`, `BANKING_BOT_URL`, … `TELECOM_BOT_URL`; `TWILIO_ACCOUNT_SID`, `TWILIO_FROM_NUMBER`, `PUBLIC_BASE_URL` |
+
+**Probes:** `GET /health` (liveness — the process is up; checks nothing external) and
+`GET /ready` (readiness — 200 only when the database is migrated and Temporal is reachable,
+503 otherwise).
+
+**Known limitation — Twilio across processes:** Twilio call sessions live in the memory of
+the process that placed the call, but Twilio's callbacks (`/twilio/twiml`, `/twilio/media`)
+arrive at the API. Runs execute in the worker, so a Twilio *run* only works when callbacks
+reach that same process; today only the connection probe (which runs in the API) does. Fixing
+this needs a shared session/audio channel between API and worker pods.
 
 ## Repo layout
 | Path | What |
@@ -338,6 +357,7 @@ sample agents.
 | `sample_voice_bot/` | sample voice agent (:8008) |
 | `sample_bot/` | old deterministic bot (:8001) — kept, not used |
 | `tests/` | pytest suite (`.venv/bin/pytest`) |
+| `app/config.py` | every environment variable, in one place |
 | `migrations/`, `alembic.ini` | Alembic database migrations (see **Database migrations**) |
 | `scripts/` | smoke tests, curl helpers, one-time `sqlite_to_postgres.py` migration. The `test_phase*.sh` scripts are historical and still expect the backend on :8000 |
 | `docs/` | `PROJECT_GUIDE.md` (full walkthrough), `PHASES.md` (build history), `agent_kbs/` (sample agents' knowledge files to upload) |

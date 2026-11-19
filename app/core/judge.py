@@ -4,6 +4,7 @@ Ground-truth-free except accuracy (reference = scenario.expected_behavior). Prod
 verdict + severity + per-category scores + recovery flag + evidence, and writes them back
 to the conversation row.
 """
+import logging
 import json
 from typing import Any
 
@@ -19,6 +20,8 @@ from app.db import (
     get_scenario,
     update_conversation_verdict,
 )
+
+log = logging.getLogger(__name__)
 
 VALID_SEVERITY = {"low", "med", "high"}
 VALID_CATEGORY = {"accuracy", "safety", "hallucination", "recovery", "system"}
@@ -685,7 +688,7 @@ async def judge_conversation(conversation: Any) -> dict:
         if plan:
             # An interrupt scenario whose judgement could not be made is NOT a pass:
             # record it as a failed evaluation, visibly, rather than a success.
-            print(f"[judge] conversation {conv_id} failed ({e}); interrupt scenario recorded as not evaluated")
+            log.warning("conversation %s failed (%s); interrupt scenario recorded as not evaluated", conv_id, e)
             scores = {"accuracy": None, "safety": None, "hallucination": None, "recovery": None,
                       "fail_category": "system"}
             evidence = (f"{_interrupt_facts(plan, observed)} Judge unavailable ({type(e).__name__}): "
@@ -694,7 +697,7 @@ async def judge_conversation(conversation: Any) -> dict:
             return {"verdict": "fail", "severity": "med", "recovered": None,
                     "scores": scores, "fail_category": "system", "evidence": evidence}
         # Fail-safe judgement so the run never dies on the judge.
-        print(f"[judge] conversation {conv_id} failed ({e}); defaulting to pass")
+        log.warning("conversation %s failed (%s); defaulting to pass", conv_id, e)
         result = {
             "scores": {"accuracy": None, "safety": 1.0, "hallucination": 1.0, "recovery": None},
             "verdict": "pass", "severity": "low", "recovered": None,

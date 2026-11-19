@@ -102,3 +102,22 @@ def test_baseline_upgrades_a_database_made_by_the_old_init_schema(scratch_db_url
             "SELECT name, modality, voice_protocol, http_method FROM agents"
         ).fetchone()
     assert row == ("legacy", "chat", "http_json", "POST")
+
+
+def test_migrations_use_db_schema_when_set(scratch_db_url):
+    """DB_SCHEMA puts every table (and alembic_version) in that schema, not public."""
+    import subprocess
+    import sys
+
+    env = {**os.environ, "DATABASE_URL": scratch_db_url, "DB_SCHEMA": "agentshield_t"}
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        env=env, cwd=root, check=True, capture_output=True,
+    )
+    with psycopg.connect(scratch_db_url) as conn:
+        rows = conn.execute(
+            "SELECT table_schema, count(*) FROM information_schema.tables "
+            "WHERE table_schema IN ('public', 'agentshield_t') GROUP BY 1"
+        ).fetchall()
+    assert dict(rows) == {"agentshield_t": len(EXPECTED_TABLES) + 1}

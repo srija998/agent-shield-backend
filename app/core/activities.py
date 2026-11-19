@@ -27,6 +27,7 @@ Nothing here decides *when* it runs — that is the orchestrator's job. Every fu
 also callable directly, which is what the current asyncio path still does; @activity.defn
 only attaches metadata.
 """
+import logging
 import json as _json
 
 from temporalio import activity
@@ -54,6 +55,8 @@ from app.db import (
     replace_scenarios,
     update_run,
 )
+
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +95,7 @@ async def prepare_scenarios(
         from app.core.discover import discover_agent, looks_generic
 
         if looks_generic(description):
-            print(f"[activities] no docs/description — auto-discovering agent {agent.get('id')}")
+            log.info("no docs/description — auto-discovering agent %s", agent.get("id"))
             description = await discover_agent(agent)
 
     # Identify the knowledge's distinct topics/conditions/branches first, so generation
