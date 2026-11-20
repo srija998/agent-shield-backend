@@ -62,6 +62,11 @@ CORS_ALLOWED_ORIGINS: list[str] = env_list(
     "CORS_ALLOWED_ORIGINS", "http://localhost:3100,http://127.0.0.1:3100"
 )
 
+# API token auth. Comma-separated "name:sha256hex" entries, one per token, made with
+# `python scripts/create_api_token.py <name>`. Only HASHES go here, never raw tokens.
+# Empty (the local default) = auth OFF. In production this comes from a Secret.
+API_TOKEN_HASHES: list[str] = env_list("API_TOKEN_HASHES", "")
+
 # --- Logging -----------------------------------------------------------------
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 # "text" (readable, default) or "json" (one JSON object per line, for log collectors).

@@ -34,7 +34,11 @@ this repo's root (there is no `backend/` folder any more — old comments that s
   `mapping.yaml` = sample agent key → display name + description. `inventory.yaml` =
   customers → sample agents. Docker: `Dockerfile` + `docker-compose.yml` +
   `docker/.env.example` (Docker-only env, separate from `.env`).
-- Keep it simple — no auth, Redis, Celery. Don't over-engineer.
+- **Auth:** static API tokens (`app/auth.py`). DevOps runs `scripts/create_api_token.py
+  <name>`, hands out the token, and puts only its SHA-256 hash in `API_TOKEN_HASHES`.
+  Every router except `/health`, `/ready`, `/twilio/*` requires `Authorization: Bearer`.
+  Empty `API_TOKEN_HASHES` = auth off (local dev). `GET /auth/me` checks a token.
+- Keep it simple — no user accounts/OAuth, Redis, Celery. Don't over-engineer.
 
 ## Pipeline
 ```

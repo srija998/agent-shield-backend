@@ -1,12 +1,13 @@
 """AgentShield backend entrypoint: FastAPI app, CORS, and health/readiness probes."""
 import logging
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import CORS_ALLOWED_ORIGINS, SEED_SAMPLE_DATA
 from app.db_migrations import ensure_schema_current
+from app.auth import log_auth_mode
 from app.logging_config import configure_logging
 
 configure_logging()
@@ -30,6 +31,7 @@ def _startup() -> None:
     # The schema is applied by `alembic upgrade head` (run_all.sh / docker-compose / a
     # Kubernetes Job do it before starting the API). Refuse to start against an
     # out-of-date database rather than fail later on a missing column.
+    log_auth_mode()
     ensure_schema_current()
     if SEED_SAMPLE_DATA:
         from app.core.adapter import seed_inventory, seed_sample_agent
@@ -71,11 +73,16 @@ async def ready() -> JSONResponse:
     return JSONResponse({"ok": ok, "checks": checks}, status_code=200 if ok else 503)
 
 
+from app import auth  # noqa: E402
 from app.routers import agents, conversations, flows, inventory, runs, twilio  # noqa: E402
 
-app.include_router(runs.router)
-app.include_router(agents.router)
-app.include_router(conversations.router)
-app.include_router(inventory.router)
+# Every app route needs an API token (app/auth.py). /health, /ready and /twilio/* stay
+# open: probes and Twilio's own callbacks can't send our token.
+_auth = [Depends(auth.require_token)]
+app.include_router(auth.router)
+app.include_router(runs.router, dependencies=_auth)
+app.include_router(agents.router, dependencies=_auth)
+app.include_router(conversations.router, dependencies=_auth)
+app.include_router(inventory.router, dependencies=_auth)
 app.include_router(twilio.router)
-app.include_router(flows.router)
+app.include_router(flows.router, dependencies=_auth)
