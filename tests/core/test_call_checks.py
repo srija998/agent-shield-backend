@@ -1,5 +1,6 @@
-"""app.core.call_checks — loops in real calls are measured in code, and the Judge enforces
-them; ordinary calls with many different questions are not flagged."""
+"""How the Judge grades REAL (imported) calls: loops are measured in code (app.core.call_checks)
+and enforced; the call is graded against the agent's own docs and flow; ordinary calls with
+many different questions are not flagged; crash-test conversations are judged as before."""
 import json
 
 from app.core import judge
@@ -119,4 +120,47 @@ async def test_a_good_real_call_still_passes(monkeypatch):
 async def test_crash_test_conversations_are_judged_as_before(monkeypatch):
     saved, (system, user) = await _judge(monkeypatch, LOOPING_CALL, "test")
     assert saved["verdict"] == "pass"                       # unchanged behaviour for crash tests
-    assert "REAL CALL" not in system and "CHECKED IN CODE" not in user
+    assert "REAL CALL" not in system + user and "CHECKED IN CODE" not in user
+    assert "AGENT DOCS" not in user and "Renewals." in user
+
+
+# --- graded against the agent's own docs and flow ---------------------------------------
+AGENT = {"id": 3, "kind": "call_log", "name": "Maya", "description": "Reschedules visits.",
+         "knowledge": "Clinic hours are 8am-5pm.", "knowledge_name": "clinic_faq.md"}
+FLOW_ROW = {
+    "id": 9, "name": "maya_rescheduling.yaml",
+    "nodes_json": json.dumps([
+        {"id": "greet", "name": "Greeting", "type": "say", "purpose": "Introduce yourself"},
+        {"id": "verify", "name": "Verify identity", "type": "ask", "field": {"key": "dob"},
+         "purpose": "Confirm date of birth"},
+    ]),
+    "edges_json": json.dumps([{"from": "greet", "to": "verify", "label": "next"}]),
+}
+
+
+def _block(monkeypatch, agent=AGENT, flow=FLOW_ROW):
+    monkeypatch.setattr(judge, "get_run", lambda rid: {"id": rid, "agent_id": 3, "source": "imported"})
+    monkeypatch.setattr(judge, "get_agent", lambda aid: dict(agent))
+    monkeypatch.setattr(judge, "list_agent_flows", lambda aid: [{"id": 9}] if flow else [])
+    monkeypatch.setattr(judge, "get_agent_flow", lambda fid: flow)
+    return judge._agent_block({"run_id": 1})
+
+
+def test_real_call_is_graded_against_docs_and_flow(monkeypatch):
+    block = _block(monkeypatch)
+    assert "REAL CALL" in block and "[PERSON]" in block
+    assert "REFERENCE — grade this call against the material below" in block
+    assert "AGENT DOCS (clinic_faq.md)" in block and "Clinic hours are 8am-5pm" in block
+    assert "AGENT FLOW (maya_rescheduling.yaml)" in block
+    assert "- verify [ask] Verify identity — collects 'dob': Confirm date of birth" in block
+    assert "greet -> verify (next)" in block
+
+
+def test_reference_material_is_optional_bounded_and_never_fatal(monkeypatch):
+    block = _block(monkeypatch, agent={**AGENT, "knowledge": None}, flow=None)
+    assert "REAL CALL" in block and "REFERENCE" not in block
+    monkeypatch.setattr(judge, "CALL_JUDGE_DOCS_MAX_CHARS", 100)
+    block = _block(monkeypatch, agent={**AGENT, "knowledge": "x" * 50000}, flow=None)
+    assert "x" * 100 in block and "x" * 101 not in block
+    block = _block(monkeypatch, flow={**FLOW_ROW, "nodes_json": "{not json"})   # broken flow row
+    assert "AGENT DOCS" in block and "AGENT FLOW" not in block

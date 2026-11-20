@@ -5,6 +5,7 @@ Database writes and the LLM are faked; redaction is real (it is the safety prope
 import pytest
 
 from app.core import call_import
+from app.core.call_sources import CallSourceError, json_api
 from app.core.redact import RedactionUnavailable
 
 AGENT = {"id": 7, "name": "Maya Rescheduler", "description": "Reschedules clinic visits."}
@@ -22,41 +23,26 @@ RAW = {
 }
 
 
-# The mapping the generic reader would learn for RAW's layout.
-MAPPING = {
-    "list": {"items": "calls", "id": "call_id", "fields": {}},
-    "call": {
-        "turns": "turns", "speaker": "role", "text": "text", "order": "turn_index",
-        "agent_values": ["agent"], "ignore_values": [], "latency": "latency_ms",
-        "tokens": ["prompt_tokens", "completion_tokens"],
-        "fields": {"flow": "snapshot.flow", "flow_version": "snapshot.flow_version",
-                   "direction": "snapshot.direction", "end_status": "outcome.end_status"},
-        "collected": {"items": "values", "key": "field_key", "value": "value",
-                      "status": "status", "attempts": "attempts"},
-    },
-}
+# The mapping the generic reader learns for RAW's layout (detection is tested in
+# test_call_sources; here it just saves writing the mapping out by hand).
+MAPPING = {"list": {"items": "calls", "id": "call_id", "fields": {}},
+           "call": json_api.detect_call(RAW)[0]}
 SOURCE = {"id": 9, "base_url": "https://x.test", "token": "t", "list_path": "/calls",
           "call_path": "/calls/{id}", "mapping": MAPPING}
 
 
-class FakeReader:
-    """Stands in for json_api.get_call: serves RAW, optionally failing one id."""
+def _use(monkeypatch, fail_on=None):
+    """Serve RAW for every call id (failing `fail_on`); returns the ids fetched."""
+    fetched = []
 
-    def __init__(self, raw=RAW, fail_on=None):
-        self.raw, self.fail_on, self.fetched = raw, fail_on, []
-
-    async def get_call(self, source, call_id):
-        from app.core.call_sources import CallSourceError
-
-        self.fetched.append(call_id)
-        if call_id == self.fail_on:
+    async def get_call(source, call_id):
+        fetched.append(call_id)
+        if call_id == fail_on:
             raise CallSourceError("not found on the call source", 404)
-        return self.raw
+        return RAW
 
-
-def _use(monkeypatch, reader):
-    monkeypatch.setattr(call_import.json_api, "get_call", reader.get_call)
-    return reader
+    monkeypatch.setattr(call_import.json_api, "get_call", get_call)
+    return fetched
 
 
 @pytest.fixture
@@ -95,11 +81,11 @@ def fake_db(monkeypatch):
 
 
 async def test_import_stores_redacted_calls_as_an_imported_run(monkeypatch, fake_db):
-    reader = _use(monkeypatch, FakeReader())
+    fetched = _use(monkeypatch)
     run_id = await call_import.import_calls(SOURCE, AGENT, ["abcdef12", "abcdef34"])
 
     assert run_id == 101 and fake_db["runs"] == [{"agent_id": 7, "source": "imported"}]
-    assert reader.fetched == ["abcdef12", "abcdef34"]
+    assert fetched == ["abcdef12", "abcdef34"]
     assert len(fake_db["scenarios"]) == 2
     s = fake_db["scenarios"][0]
     assert "external_ref" not in s
@@ -127,25 +113,24 @@ async def test_import_stores_redacted_calls_as_an_imported_run(monkeypatch, fake
         assert secret not in everything
 
 
-async def test_one_bad_call_stores_nothing(monkeypatch, fake_db):
-    _use(monkeypatch, FakeReader(fail_on="abcdef34"))
-    from app.core.call_sources import CallSourceError
+def _unavailable():
+    raise RedactionUnavailable("no presidio")
 
-    with pytest.raises(CallSourceError):
-        await call_import.import_calls(SOURCE, AGENT, ["abcdef12", "abcdef34"])
+
+@pytest.mark.parametrize("ids,fail_on,source,no_redaction,error,fetches", [
+    (["abcdef12", "abcdef34"], "abcdef34", SOURCE, False, CallSourceError, True),  # one bad call
+    (["abcdef12"], None, SOURCE, True, RedactionUnavailable, False),               # fail closed
+    (["abcdef12"], None, {**SOURCE, "mapping": None}, False, CallSourceError, False),  # not set up
+])
+async def test_import_stores_nothing_when_anything_fails(
+        monkeypatch, fake_db, ids, fail_on, source, no_redaction, error, fetches):
+    fetched = _use(monkeypatch, fail_on)
+    if no_redaction:
+        monkeypatch.setattr(call_import, "check_available", _unavailable)
+    with pytest.raises(error):
+        await call_import.import_calls(source, AGENT, ids)
     assert fake_db["runs"] == [] and fake_db["messages"] == []
-
-
-async def test_redaction_unavailable_stores_and_fetches_nothing(monkeypatch, fake_db):
-    reader = _use(monkeypatch, FakeReader())
-
-    def unavailable():
-        raise RedactionUnavailable("no presidio")
-
-    monkeypatch.setattr(call_import, "check_available", unavailable)
-    with pytest.raises(RedactionUnavailable):
-        await call_import.import_calls(SOURCE, AGENT, ["abcdef12"])
-    assert reader.fetched == [] and fake_db["runs"] == []
+    assert bool(fetched) == fetches
 
 
 def test_agent_name_words_are_allowed():
@@ -186,10 +171,9 @@ async def test_group_failures_needs_two_failures(monkeypatch):
 
 
 async def test_reanalysing_a_call_reuses_its_record(monkeypatch, fake_db):
-    _use(monkeypatch, FakeReader())
-    src = SOURCE
-    await call_import.import_calls(src, AGENT, ["abcdef12"])
-    await call_import.import_calls(src, AGENT, ["abcdef12"])
+    _use(monkeypatch)
+    await call_import.import_calls(SOURCE, AGENT, ["abcdef12"])
+    await call_import.import_calls(SOURCE, AGENT, ["abcdef12"])
     assert len(fake_db["calls"]) == 1 and len(fake_db["runs"]) == 2
     rec_id = fake_db["calls"][(7, "abcdef12")]["id"]
     assert [c[2] for c in fake_db["conversations"]] == [rec_id, rec_id]
@@ -202,12 +186,3 @@ def test_call_facts_duration():
     })
     assert facts["duration_s"] == 163 and facts["disposition"] == "Booked"
     assert call_import.call_facts({"started_at": "x", "ended_at": None})["duration_s"] is None
-
-
-async def test_import_refuses_a_source_without_a_mapping(monkeypatch, fake_db):
-    from app.core.call_sources import CallSourceError
-
-    reader = _use(monkeypatch, FakeReader())
-    with pytest.raises(CallSourceError, match="isn't set up"):
-        await call_import.import_calls({**SOURCE, "mapping": None}, AGENT, ["abcdef12"])
-    assert reader.fetched == [] and fake_db["runs"] == []

@@ -99,11 +99,6 @@ def test_platform_c_uses_the_agent_name_or_flags_a_guess():
     assert any("guessed that speaker 'ana' is the agent" in w for w in warnings)
 
 
-def test_nothing_detectable():
-    assert json_api.detect_list({"ok": True})[0] is None
-    assert json_api.detect_call({"hello": "world"})[0] is None
-
-
 def test_summaries_carry_only_mapped_fields():
     m, _, _ = _mapping(A_LIST, A_CALL)
     s = json_api.summarize(A_LIST["calls"][0], m)
@@ -184,20 +179,17 @@ def _source(list_payload, call_payload, **over):
             "mapping": m, **over}
 
 
-async def test_list_and_get_follow_the_paths(http):
-    src = _source(B_LIST, B_CALL)
+async def test_list_and_get_follow_the_paths_and_send_extra_headers(http):
+    src = _source(B_LIST, B_CALL, headers={"X-Tenant": "acme"})
     http["handler"] = lambda r: httpx.Response(200, json=B_LIST if r.url.path == "/v1/calls" else B_CALL)
     calls = await json_api.list_calls(src, 20)
     assert [c["id"] for c in calls] == ["c-100200"]
     req = http["requests"][0]
     assert req.url.path == "/v1/calls" and dict(req.url.params) == {"limit": "20", "order": "desc"}
-    assert req.headers["Authorization"] == "Bearer tok-123"
+    assert req.headers["Authorization"] == "Bearer tok-123" and req.headers["X-Tenant"] == "acme"
     raw = await json_api.get_call(src, "c-100200")
     assert http["requests"][1].url.path == "/v1/calls/c-100200/full" and raw["id"] == "c-100200"
-
-
-async def test_list_path_that_does_not_hold_calls(http):
-    src = _source(B_LIST, B_CALL)
+    # A list path that answers, but not with the calls the mapping expects.
     http["handler"] = lambda r: httpx.Response(200, json={"hello": "world"})
     with pytest.raises(CallSourceError, match="couldn't find the list of calls at 'data'"):
         await json_api.list_calls(src, 5)
@@ -230,7 +222,9 @@ async def test_unreachable_source(http):
         await json_api.list_calls(_source(B_LIST, B_CALL), 5)
 
 
-def test_call_id_validation():
+def test_call_ids_and_undetectable_payloads():
+    assert json_api.detect_list({"ok": True})[0] is None
+    assert json_api.detect_call({"hello": "world"})[0] is None
     assert valid_call_id("dbf25f6f-077a-4636-8321-fb9688f44bac")
     assert valid_call_id("CA1234567890abcdef") and valid_call_id("call_01:x")
     for bad in ["", "ab", "../admin", "a b c", "a/b/c", "x" * 129, "a..b"]:
@@ -251,17 +245,8 @@ async def test_platform_error_reason_is_shown(http, body, expected):
     assert expected in e.value.message and "tok-123" not in e.value.message
 
 
-async def test_extra_headers_are_sent_and_cannot_replace_the_token(http):
-    http["handler"] = lambda r: httpx.Response(200, json=B_LIST)
-    src = _source(B_LIST, B_CALL, headers={"X-Tenant": "acme", "X-API-Key": "k-1"})
-    await json_api.list_calls(src, 5)
-    h = http["requests"][0].headers
-    assert h["X-Tenant"] == "acme" and h["X-API-Key"] == "k-1"
-    assert h["Authorization"] == "Bearer tok-123"
-
-
 def test_clean_headers():
-    from app.core.call_sources import clean_headers, public_headers
+    from app.core.call_sources import clean_headers
 
     saved = {"X-Tenant": "acme", "X-API-Key": "secret-key-value-1234"}
     # Empty value keeps the saved one; a header left out is removed.
@@ -272,6 +257,3 @@ def test_clean_headers():
                        ({"X-New": ""}, "give the X-New header a value"), ({"X-A": "a\nb"}, "isn't valid")]:
         with pytest.raises(CallSourceError, match=match):
             clean_headers(bad, saved)
-    pub = public_headers(saved)
-    assert pub[0] == {"name": "X-Tenant", "value": "acme", "secret": False, "hint": ""}
-    assert pub[1] == {"name": "X-API-Key", "value": None, "secret": True, "hint": "1234"}

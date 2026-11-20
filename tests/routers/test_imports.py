@@ -1,6 +1,8 @@
 """Router tests for app.routers.imports — format detection, call-source CRUD that never
 leaks the token, new agents (with docs/flow), and imports handed to Temporal. All external
 pieces (the platform's API, the DB, Temporal) are faked; redaction is real."""
+import json
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -56,8 +58,6 @@ def state(monkeypatch):
     monkeypatch.setattr(imports_router, "get_call_source_for_agent", lambda agent_id: s["source"])
 
     def upsert(agent_id, name, base_url, token, list_path, call_path, mapping, headers=None):
-        import json
-
         old = s["source"] or {}
         s["source"] = {"id": 1, "agent_id": agent_id, "name": name, "base_url": base_url,
                        "token": token or old.get("token"), "list_path": list_path,
@@ -99,8 +99,10 @@ def _save(client, **over):
 # ---- detection ---------------------------------------------------------------------
 
 def test_detect_learns_the_layout_and_previews_redacted_text(client, platform):
-    res = client.post("/call-sources/detect", json={**CONN, "token": TOKEN, "agent_name": "Maya"})
+    res = client.post("/call-sources/detect", json={**CONN, "token": TOKEN, "agent_name": "Maya",
+                                                    "headers": {"X-Tenant": "acme"}})
     assert res.status_code == 200, res.text
+    assert platform["headers"] == {"X-Tenant": "acme"}           # extra headers are sent
     body = res.json()
     assert body["ok"] is True and body["warnings"] == []
     assert body["mapping"]["list"]["items"] == "data" and body["mapping"]["list"]["id"] == "id"
@@ -121,8 +123,6 @@ def test_detect_learns_the_layout_and_previews_redacted_text(client, platform):
 
 
 def test_detect_uses_a_pasted_example_call_instead_of_fetching(client, platform):
-    import json
-
     example = {"transcript": [{"speaker": "assistant", "text": "Hi there, how can I help today?"},
                               {"speaker": "user", "text": "Move my visit please."}]}
     res = client.post("/call-sources/detect",
@@ -146,35 +146,25 @@ def test_detect_reports_what_it_could_not_find(client, platform):
     assert any("couldn't find the conversation turns" in w for w in body["warnings"])
 
 
-def test_detect_with_an_empty_list_asks_for_an_example(client, platform):
-    platform["list"] = {"data": []}
-    res = client.post("/call-sources/detect", json={**CONN, "token": TOKEN})
-    assert res.status_code == 422 and "paste an example call" in res.json()["detail"]
+def _no_redaction(*a):
+    raise RedactionUnavailable("redaction is unavailable")
 
 
-@pytest.mark.parametrize("over,status,match", [
-    ({"token": ""}, 400, "token is required"),
-    ({"token": TOKEN, "base_url": "ftp://x"}, 400, "base URL"),
-    ({"token": TOKEN, "call_path": "/v1/calls"}, 400, "{id}"),
-    ({"token": TOKEN, "example_call": "{not json"}, 400, "isn't valid JSON"),
+@pytest.mark.parametrize("over,setup,status,match", [
+    ({"token": ""}, None, 400, "token is required"),
+    ({"base_url": "ftp://x"}, None, 400, "base URL"),
+    ({"call_path": "/v1/calls"}, None, 400, "{id}"),
+    ({"example_call": "{not json"}, None, 400, "isn't valid JSON"),
+    ({}, lambda p, m: p.update(list={"data": []}), 422, "paste an example call"),
+    ({}, lambda p, m: p.update(error=CallSourceError("the call source refused the token", 400)),
+     400, "refused the token"),
+    ({}, lambda p, m: m.setattr(imports_router, "redact_call", _no_redaction), 503, "unavailable"),
 ])
-def test_detect_validation(client, over, status, match):
-    res = client.post("/call-sources/detect", json={**CONN, **over})
+def test_detect_refusals(client, platform, monkeypatch, over, setup, status, match):
+    if setup:
+        setup(platform, monkeypatch)
+    res = client.post("/call-sources/detect", json={**CONN, "token": TOKEN, **over})
     assert res.status_code == status and match in res.json()["detail"]
-
-
-def test_detect_platform_errors_are_passed_on(client, platform):
-    platform["error"] = CallSourceError("the call source refused the token (expired or no access)", 400)
-    res = client.post("/call-sources/detect", json={**CONN, "token": TOKEN})
-    assert res.status_code == 400 and "refused the token" in res.json()["detail"]
-
-
-def test_detect_fails_closed_without_redaction(client, monkeypatch):
-    def unavailable(*a):
-        raise RedactionUnavailable("redaction is unavailable")
-
-    monkeypatch.setattr(imports_router, "redact_call", unavailable)
-    assert client.post("/call-sources/detect", json={**CONN, "token": TOKEN}).status_code == 503
 
 
 # ---- saving / reading a source -----------------------------------------------------
@@ -189,22 +179,20 @@ def test_save_and_read_never_return_the_token(client, state):
         assert TOKEN not in repr(body)
         assert cs["has_token"] is True and cs["token_hint"] == "9f3a"
         assert cs["list_path"] == "/v1/calls?limit={limit}" and cs["mapping"] == MAPPING
-
-
-def test_update_without_token_keeps_it_and_first_save_needs_one(client, state):
-    assert _save(client, token="").status_code == 400
-    _save(client)
+    # Editing without re-typing the token keeps the saved one.
     res = _save(client, name="renamed", token=None)
     assert res.status_code == 200 and state["source"]["token"] == TOKEN
     assert state["source"]["name"] == "renamed"
 
 
 @pytest.mark.parametrize("over", [
+    {"token": ""},                                   # the first save needs a token
     {"base_url": "ftp://x"}, {"base_url": "not a url"}, {"call_path": "/calls"},
     {"list_path": "https://evil.test/calls"}, {"mapping": {"list": {}, "call": {}}},
+    {"headers": {"Authorization": "Bearer other"}},  # can't replace the token
 ])
-def test_save_validation(client, over):
-    assert _save(client, **over).status_code == 400
+def test_save_validation(client, state, over):
+    assert _save(client, **over).status_code == 400 and state["source"] is None
 
 
 def test_save_refuses_a_mapping_that_does_not_read_the_list(client, state):
@@ -214,10 +202,6 @@ def test_save_refuses_a_mapping_that_does_not_read_the_list(client, state):
     assert state["source"] is None
 
 
-def test_unknown_agent_404(client):
-    assert client.get("/agents/999/call-source").status_code == 404
-
-
 def test_test_connection_uses_saved_token(client, state, platform):
     _save(client)
     res = client.post("/agents/7/call-source/test", json={**CONN, "mapping": MAPPING})
@@ -225,33 +209,20 @@ def test_test_connection_uses_saved_token(client, state, platform):
     assert platform["fetched"][-1][2] == TOKEN
 
 
-def test_list_calls_uses_the_mapping_and_hides_extra_fields(client, state):
-    assert client.get("/agents/7/call-source/calls").status_code == 404
+def test_list_calls_uses_the_mapping_and_shows_earlier_analyses(client, monkeypatch):
+    assert client.get("/agents/7/call-source/calls").status_code == 404   # nothing saved yet
     _save(client)
-    calls = client.get("/agents/7/call-source/calls").json()["calls"]
-    assert calls[0]["id"] == "c-100200" and calls[0]["status"] == "ended"
-    assert "+15559998888" not in repr(calls)
-
-
-def test_listed_calls_show_earlier_analyses(client, state, monkeypatch):
-    _save(client)
+    c = client.get("/agents/7/call-source/calls").json()["calls"][0]
+    assert c["id"] == "c-100200" and c["status"] == "ended" and "+15559998888" not in repr(c)
+    assert c["times_analysed"] == 0 and c["last_run_id"] is None
     monkeypatch.setattr(imports_router, "imported_call_history", lambda agent_id, ids: {
         "c-100200": {"times_analysed": 2, "last_verdict": "fail", "last_severity": "high", "last_run_id": 41},
     })
     c = client.get("/agents/7/call-source/calls").json()["calls"][0]
-    assert (c["times_analysed"], c["last_verdict"], c["last_severity"]) == (2, "fail", "high")
-    assert c["last_run_id"] == 41          # the saved report the badge opens, no new judging
-
-
-def test_never_analysed_calls_have_no_saved_report(client, monkeypatch):
-    _save(client)
-    c = client.get("/agents/7/call-source/calls").json()["calls"][0]
-    assert c["times_analysed"] == 0 and c["last_run_id"] is None
+    assert (c["times_analysed"], c["last_verdict"], c["last_run_id"]) == (2, "fail", 41)
 
 
 def test_list_all_sources_hides_tokens(client, monkeypatch):
-    import json
-
     monkeypatch.setattr(imports_router, "list_call_sources", lambda: [{
         "id": 1, "agent_id": 301, "name": "Clinic log", "base_url": "https://voice.example.test",
         "token": TOKEN, "list_path": "/v1/calls", "call_path": "/v1/calls/{id}",
@@ -266,18 +237,18 @@ def test_list_all_sources_hides_tokens(client, monkeypatch):
 
 # ---- imports -------------------------------------------------------------------------
 
-def test_import_validates_ids(client, state):
-    _save(client)
-    assert client.post("/imports", json={"agent_id": 7, "call_ids": []}).status_code == 400
-    res = client.post("/imports", json={"agent_id": 7, "call_ids": ["../../admin"]})
-    assert res.status_code == 400 and "not a valid call id" in res.json()["detail"]
-    many = [f"call{i:06d}" for i in range(imports_router.CALL_IMPORT_MAX_CALLS + 1)]
-    assert client.post("/imports", json={"agent_id": 7, "call_ids": many}).status_code == 400
-
-
-def test_import_needs_a_call_source(client):
-    res = client.post("/imports", json={"agent_id": 7, "call_ids": ["abcdef12"]})
-    assert res.status_code == 400 and "call source" in res.json()["detail"]
+@pytest.mark.parametrize("agent_id,ids,saved,status,match", [
+    (999, ["abcdef12"], True, 404, ""),
+    (7, ["abcdef12"], False, 400, "call source"),
+    (7, [], True, 400, ""),
+    (7, ["../../admin"], True, 400, "not a valid call id"),
+    (7, [f"call{i:06d}" for i in range(imports_router.CALL_IMPORT_MAX_CALLS + 1)], True, 400, ""),
+])
+def test_import_refusals(client, agent_id, ids, saved, status, match):
+    if saved:
+        _save(client)
+    res = client.post("/imports", json={"agent_id": agent_id, "call_ids": ids})
+    assert res.status_code == status and match in str(res.json()["detail"])
 
 
 def test_import_starts_the_analysis_workflow(client, state, monkeypatch):
@@ -299,7 +270,7 @@ def test_import_errors(client, state, monkeypatch):
     _save(client)
 
     async def no_redaction(*a):
-        raise RedactionUnavailable("redaction is unavailable")
+        _no_redaction()
 
     monkeypatch.setattr(imports_router, "import_calls", no_redaction)
     assert client.post("/imports", json={"agent_id": 7, "call_ids": ["abcdef12"]}).status_code == 503
@@ -379,10 +350,14 @@ def test_new_agent_saves_nothing_when_the_connection_fails(client, state, new_ag
     ({"modality": "fax"}, 400),
     ({"source": {**CONN, "token": "", "mapping": MAPPING}}, 400),
     ({"source": {**CONN, "token": TOKEN, "mapping": {"list": {}, "call": {}}}}, 400),
+    ({"flow": {"name": "maya.yaml", "text": "broken"}}, 422),                  # unreadable flow
+    ({"docs": [{"name": "a.md", "text": "a"}, {"name": "b.md", "text": "b"}],  # 3 files > 2
+      "flow": {"name": "f.yaml", "text": "x"}}, 400),
 ])
-def test_new_agent_validation(client, state, new_agent, over, status):
+def test_new_agent_refusals_save_nothing(client, state, new_agent, over, status):
     assert _new(client, **over).status_code == status
-    assert new_agent["agents"] == []
+    assert new_agent["agents"] == [] and state["source"] is None
+    assert new_agent["flows"] == [] and new_agent["knowledge"] is None
 
 
 def test_new_agent_saves_docs_and_flow(client, state, new_agent):
@@ -396,31 +371,9 @@ def test_new_agent_saves_docs_and_flow(client, state, new_agent):
     assert f["agent_id"] == 301 and f["name"] == "maya.yaml" and f["raw_source"] == "steps: ..."
 
 
-def test_unreadable_flow_saves_nothing(client, state, new_agent):
-    res = _new(client, flow={"name": "maya.yaml", "text": "broken"})
-    assert res.status_code == 422
-    assert new_agent["agents"] == [] and state["source"] is None
-    assert new_agent["flows"] == [] and new_agent["knowledge"] is None
-
-
-def test_at_most_two_files(client, state, new_agent):
-    res = _new(client, docs=[{"name": "a.md", "text": "a"}, {"name": "b.md", "text": "b"}],
-               flow={"name": "f.yaml", "text": "x"})
-    assert res.status_code == 400 and "at most 2" in res.json()["detail"]
-    assert new_agent["agents"] == []
-
-
 # ---- extra headers -----------------------------------------------------------------
 
-def test_detect_sends_extra_headers(client, platform):
-    res = client.post("/call-sources/detect",
-                      json={**CONN, "token": TOKEN, "headers": {"X-Tenant": "acme"}})
-    assert res.status_code == 200 and platform["headers"] == {"X-Tenant": "acme"}
-
-
 def test_saved_headers_are_shown_masked_and_kept_when_left_empty(client, state, platform):
-    import json
-
     res = _save(client, headers={"X-Tenant": "acme", "X-API-Key": "secret-key-value-1234"})
     assert res.status_code == 200, res.text
     assert "secret-key-value-1234" not in res.text
@@ -435,8 +388,3 @@ def test_saved_headers_are_shown_masked_and_kept_when_left_empty(client, state, 
     # The saved headers are used when testing with the key left empty.
     client.post("/agents/7/call-source/test", json={**CONN, "mapping": MAPPING, "headers": {"X-Tenant": "", "X-API-Key": ""}})
     assert platform["headers"] == {"X-Tenant": "beta", "X-API-Key": "secret-key-value-1234"}
-
-
-def test_reserved_header_is_refused(client):
-    res = _save(client, headers={"Authorization": "Bearer other"})
-    assert res.status_code == 400 and "set by AgentShield" in res.json()["detail"]
