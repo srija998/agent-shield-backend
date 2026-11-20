@@ -46,7 +46,7 @@ from app.temporal.health import (
     thread_probe,
 )
 from app.temporal.policies import ALL_ACTIVITIES, options_for
-from app.temporal.workflows import AgentTestWorkflow, RunGroupWorkflow
+from app.temporal.workflows import AgentTestWorkflow, CallAnalysisWorkflow, RunGroupWorkflow
 
 from app.logging_config import configure_logging
 
@@ -103,7 +103,7 @@ async def main() -> None:
     )
 
     # Product workflows first, then the disposable wiring/policy probes.
-    workflows = [RunGroupWorkflow, AgentTestWorkflow]
+    workflows = [RunGroupWorkflow, AgentTestWorkflow, CallAnalysisWorkflow]
     probe_workflows = [
         HealthWorkflow, RetryProbeWorkflow, NonRetryableProbeWorkflow,
         ConcurrencyProbeWorkflow,

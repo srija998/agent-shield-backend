@@ -110,12 +110,36 @@ async def upload_flow(agent_id: int, body: UploadFlow) -> dict:
     if get_agent(agent_id) is None:
         raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
 
-    fmt = _format_hint(body.filename, body.source_format)
+    parsed = await parse_uploaded_flow(body.content, body.filename, body.source_format)
+    name = body.filename or parsed["agent_name"]
+    flow_id = insert_agent_flow(
+        agent_id=agent_id, name=name, source_format=parsed["source_format"],
+        raw_source=body.content, nodes=parsed["nodes"], edges=parsed["edges"],
+        extraction_method=parsed["extraction_method"],
+    )
+    return {
+        "flow_id": flow_id, "agent_id": agent_id, "name": name,
+        "agent_name": parsed["agent_name"], "source_format": parsed["source_format"],
+        "extraction_method": parsed["extraction_method"],
+        "nodes": parsed["nodes"], "edges": parsed["edges"],
+    }
+
+
+async def parse_uploaded_flow(
+    content: str, filename: str | None = None, source_format: str | None = None
+) -> dict:
+    """Parse + validate a flow file without storing it (raises HTTPException 422).
+
+    Deterministic extraction first; the LLM fallback only when no node collection can be
+    found confidently, validated by the same rules. Shared by POST /agents/{id}/flows and
+    POST /call-sources/agents, which must check a flow BEFORE creating the agent.
+    """
+    fmt = _format_hint(filename, source_format)
     try:
-        parsed = parse_flow(body.content, fmt)
+        parsed = parse_flow(content, fmt)
     except FlowAmbiguousError as e:
         try:
-            parsed = await extract_flow_with_llm(body.content, fmt or "json")
+            parsed = await extract_flow_with_llm(content, fmt or "json")
         except FlowExtractionError as llm_error:
             raise HTTPException(
                 status_code=422,
@@ -130,19 +154,7 @@ async def upload_flow(agent_id: int, body: UploadFlow) -> dict:
             ) from llm_error
     except FlowParseError as e:
         raise HTTPException(status_code=422, detail={"errors": e.errors}) from e
-
-    name = body.filename or parsed["agent_name"]
-    flow_id = insert_agent_flow(
-        agent_id=agent_id, name=name, source_format=parsed["source_format"],
-        raw_source=body.content, nodes=parsed["nodes"], edges=parsed["edges"],
-        extraction_method=parsed["extraction_method"],
-    )
-    return {
-        "flow_id": flow_id, "agent_id": agent_id, "name": name,
-        "agent_name": parsed["agent_name"], "source_format": parsed["source_format"],
-        "extraction_method": parsed["extraction_method"],
-        "nodes": parsed["nodes"], "edges": parsed["edges"],
-    }
+    return parsed
 
 
 @router.get("/agents/{agent_id}/flows")

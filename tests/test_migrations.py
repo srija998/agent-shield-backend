@@ -21,6 +21,7 @@ from app.db_migrations import (
 EXPECTED_TABLES = {
     "agents", "runs", "scenarios", "conversations", "messages", "customers",
     "customer_agents", "test_cases", "run_groups", "agent_flows", "flow_scenarios",
+    "call_sources", "imported_calls",
 }
 
 
@@ -121,3 +122,128 @@ def test_migrations_use_db_schema_when_set(scratch_db_url):
             "WHERE table_schema IN ('public', 'agentshield_t') GROUP BY 1"
         ).fetchall()
     assert dict(rows) == {"agentshield_t": len(EXPECTED_TABLES) + 1}
+
+
+def _columns(url: str, table: str) -> set[str]:
+    with psycopg.connect(url) as conn:
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s", (table,)
+        ).fetchall()
+    return {r[0] for r in rows}
+
+
+def test_call_import_migration_up_and_down_keeps_existing_runs(scratch_db_url):
+    """0002 adds call_sources + runs.source + scenarios.external_ref; existing runs become
+    'test'; downgrading to 0001 removes exactly those and keeps the data."""
+    from alembic import command
+
+    command.upgrade(alembic_config(scratch_db_url), "0001")
+    with psycopg.connect(scratch_db_url) as conn:
+        conn.execute("INSERT INTO agents (name, kind, created_at) VALUES ('a', 'custom', 'x')")
+        conn.execute("INSERT INTO runs (agent_id, status) VALUES (1, 'done')")
+
+    command.upgrade(alembic_config(scratch_db_url), "0002")
+    assert "call_sources" in _tables(scratch_db_url)
+    assert "source" in _columns(scratch_db_url, "runs")
+    assert "external_ref" in _columns(scratch_db_url, "scenarios")
+    with psycopg.connect(scratch_db_url) as conn:
+        assert conn.execute("SELECT source FROM runs").fetchone() == ("test",)
+
+    command.downgrade(alembic_config(scratch_db_url), "0001")
+    assert "call_sources" not in _tables(scratch_db_url)
+    assert "source" not in _columns(scratch_db_url, "runs")
+    assert "external_ref" not in _columns(scratch_db_url, "scenarios")
+    with psycopg.connect(scratch_db_url) as conn:
+        assert conn.execute("SELECT status FROM runs").fetchone() == ("done",)
+
+
+def test_imported_calls_migration_moves_call_ids_and_downgrades(scratch_db_url):
+    """0003 moves scenarios.external_ref into imported_calls (one row per call), links the
+    conversations, drops the column; downgrading puts the call ids back."""
+    from alembic import command
+
+    command.upgrade(alembic_config(scratch_db_url), "0002")
+    with psycopg.connect(scratch_db_url) as conn:
+        conn.execute("INSERT INTO agents (name, kind, created_at) VALUES ('a', 'call_log', 'x')")
+        conn.execute("INSERT INTO runs (agent_id, status, started_at, source) VALUES (1, 'done', 't1', 'imported')")
+        conn.execute("INSERT INTO runs (agent_id, status, started_at, source) VALUES (1, 'done', 't2', 'imported')")
+        # The same call analysed in two runs, plus a second call.
+        for run_id, ref in ((1, "call-1"), (1, "call-2"), (2, "call-1")):
+            sid = conn.execute(
+                "INSERT INTO scenarios (run_id, title, external_ref) VALUES (%s, 't', %s) RETURNING id",
+                (run_id, ref),
+            ).fetchone()[0]
+            conn.execute("INSERT INTO conversations (run_id, scenario_id) VALUES (%s, %s)", (run_id, sid))
+
+    command.upgrade(alembic_config(scratch_db_url), "0003")
+    assert "external_ref" not in _columns(scratch_db_url, "scenarios")
+    with psycopg.connect(scratch_db_url) as conn:
+        calls = conn.execute(
+            "SELECT external_id, imported_at, last_imported_at FROM imported_calls ORDER BY external_id"
+        ).fetchall()
+        links = conn.execute(
+            "SELECT c.id, ic.external_id FROM conversations c "
+            "JOIN imported_calls ic ON ic.id = c.imported_call_id ORDER BY c.id"
+        ).fetchall()
+    assert calls == [("call-1", "t1", "t2"), ("call-2", "t1", "t1")]
+    assert links == [(1, "call-1"), (2, "call-2"), (3, "call-1")]
+
+    command.downgrade(alembic_config(scratch_db_url), "0002")
+    assert "imported_calls" not in _tables(scratch_db_url)
+    assert "imported_call_id" not in _columns(scratch_db_url, "conversations")
+    with psycopg.connect(scratch_db_url) as conn:
+        refs = conn.execute("SELECT external_ref FROM scenarios ORDER BY id").fetchall()
+    assert refs == [("call-1",), ("call-2",), ("call-1",)]
+
+
+def test_call_source_mapping_migration_carries_old_sources_over(scratch_db_url):
+    """0004 replaces the per-platform `format` with paths + a mapping; an existing source
+    keeps working (the old format's paths and mapping are filled in); downgrade reverses."""
+    import json as _j
+
+    from alembic import command
+
+    from app.core.call_sources import json_api
+
+    command.upgrade(alembic_config(scratch_db_url), "0003")
+    with psycopg.connect(scratch_db_url) as conn:
+        conn.execute("INSERT INTO agents (name, kind, created_at) VALUES ('a', 'call_log', 'x')")
+        conn.execute(
+            "INSERT INTO call_sources (agent_id, name, format, base_url, token, created_at, updated_at) "
+            "VALUES (1, 'dev', 'maya_replay', 'https://voice.example.test', 'tok', 't', 't')"
+        )
+
+    command.upgrade(alembic_config(scratch_db_url), "0004")
+    cols = _columns(scratch_db_url, "call_sources")
+    assert "format" not in cols and {"list_path", "call_path", "mapping_json"} <= cols
+    with psycopg.connect(scratch_db_url) as conn:
+        lp, cp, mj, token = conn.execute(
+            "SELECT list_path, call_path, mapping_json, token FROM call_sources"
+        ).fetchone()
+    assert (lp, cp, token) == ("/admin/calls?limit={limit}", "/admin/calls/{id}", "tok")
+    mapping = json_api.validate_mapping(_j.loads(mj))
+    assert mapping["call"]["turns"] == "turns" and mapping["list"]["id"] == "call_id"
+
+    command.downgrade(alembic_config(scratch_db_url), "0003")
+    cols = _columns(scratch_db_url, "call_sources")
+    assert "format" in cols and "mapping_json" not in cols
+    with psycopg.connect(scratch_db_url) as conn:
+        assert conn.execute("SELECT format, token FROM call_sources").fetchone() == ("maya_replay", "tok")
+
+
+def test_call_source_headers_migration(scratch_db_url):
+    from alembic import command
+
+    command.upgrade(alembic_config(scratch_db_url), "0004")
+    with psycopg.connect(scratch_db_url) as conn:
+        conn.execute("INSERT INTO agents (name, kind, created_at) VALUES ('a', 'call_log', 'x')")
+        conn.execute(
+            "INSERT INTO call_sources (agent_id, name, base_url, token, list_path, call_path, "
+            "mapping_json, created_at, updated_at) VALUES (1, 'n', 'https://x', 't', '/c', '/c/{id}', '{}', 't', 't')"
+        )
+    command.upgrade(alembic_config(scratch_db_url), "0005")
+    with psycopg.connect(scratch_db_url) as conn:
+        assert conn.execute("SELECT headers_json FROM call_sources").fetchone() == ("{}",)
+    command.downgrade(alembic_config(scratch_db_url), "0004")
+    assert "headers_json" not in _columns(scratch_db_url, "call_sources")

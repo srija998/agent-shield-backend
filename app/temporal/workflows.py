@@ -1,8 +1,10 @@
 """Temporal workflows — the durable form of the orchestration in app.core.orchestrator.
 
-    RunGroupWorkflow   parent: one "Run Selected Agents" click. Starts one child per
-                       agent, bounded by agent_concurrency, and waits for them all.
-    AgentTestWorkflow  child: one agent, one run. The same six stages as `start_run`.
+    RunGroupWorkflow     parent: one "Run Selected Agents" click. Starts one child per
+                         agent, bounded by agent_concurrency, and waits for them all.
+    AgentTestWorkflow    child: one agent, one run. The same six stages as `start_run`.
+    CallAnalysisWorkflow recorded real calls already imported as a run: judge -> explain
+                         failures -> group repeated failures -> score. No playing.
 
 A child workflow per agent — rather than one workflow with a fan-out of activities — is
 what makes the agents genuinely independent: each gets its own durable history, its own
@@ -30,7 +32,9 @@ with workflow.unsafe.imports_passed_through():
     from app.core.activities import (
         explain_conversation_by_id,
         fail_run,
+        finalize_imported_run,
         finalize_run,
+        group_run_failures,
         judge_conversation_by_id,
         list_conversation_ids,
         list_failed_conversation_ids,
@@ -327,3 +331,83 @@ class RunGroupWorkflow:
             "crashed": crashed,
             "runs": summaries,
         }
+
+
+@dataclass
+class CallAnalysisInput:
+    """An imported run (app.core.call_import) whose conversations are real calls."""
+    run_id: int
+    work_share: int = DEFAULT_WORK_SHARE
+
+
+@workflow.defn
+class CallAnalysisWorkflow:
+    """Analyse recorded real calls: judge -> explain+fix (failures only) -> group -> score.
+
+    AgentTestWorkflow's stages 4-6 over conversations that were imported rather than
+    played, plus one grouping step so repeated problems read as one finding.
+    """
+
+    @workflow.run
+    async def run(self, inp: CallAnalysisInput) -> dict:
+        try:
+            conversation_ids = await workflow.execute_activity(
+                list_conversation_ids, inp.run_id, **options_for(list_conversation_ids)
+            )
+            await _bounded_gather(
+                [
+                    (lambda c=cid: workflow.execute_activity(
+                        judge_conversation_by_id, c,
+                        **options_for(judge_conversation_by_id),
+                    ))
+                    for cid in conversation_ids
+                ],
+                [f"judge for conv {cid}" for cid in conversation_ids],
+                inp.work_share,
+            )
+
+            failed_ids = await workflow.execute_activity(
+                list_failed_conversation_ids, inp.run_id,
+                **options_for(list_failed_conversation_ids),
+            )
+            await _bounded_gather(
+                [
+                    (lambda c=cid: workflow.execute_activity(
+                        explain_conversation_by_id, c,
+                        **options_for(explain_conversation_by_id),
+                    ))
+                    for cid in failed_ids
+                ],
+                [f"fix for conv {cid}" for cid in failed_ids],
+                inp.work_share,
+            )
+
+            # Grouping is a summary on top of the per-call results, so losing it must not
+            # lose the run: on failure the report simply has no groups.
+            try:
+                groups = await workflow.execute_activity(
+                    group_run_failures, inp.run_id, **options_for(group_run_failures)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                workflow.logger.warning("grouping failures for run %s failed: %s", inp.run_id, e)
+                groups = []
+
+            result = await workflow.execute_activity(
+                finalize_imported_run, args=[inp.run_id, groups],
+                **options_for(finalize_imported_run),
+            )
+            return {
+                "status": "done",
+                "run_id": inp.run_id,
+                "reliability_score": result.get("reliability_score"),
+                "conversations": len(conversation_ids),
+                "failed": len(failed_ids),
+                "failure_groups": len(groups),
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await workflow.execute_activity(fail_run, inp.run_id, **options_for(fail_run))
+            raise

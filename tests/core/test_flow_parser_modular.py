@@ -67,6 +67,25 @@ def test_default():
     assert r["edges"] == [{"from": "route", "to": "b", "type": "default", "label": "default"}]
 
 
+def test_null_default_means_no_default():
+    """Exported flows often write every key, so `default: null` on every step — that is
+    "no default", not a transition to nowhere (it used to fail every step)."""
+    r = _parse(_flow([
+        {"id": "greet", "kind": "say", "next": "ask_dob", "default": None},
+        {"id": "ask_dob", "kind": "ask", "default": None,
+         "cases": [{"when": "ok", "goto": "done"}]},
+        {"id": "done", "kind": "end", "default": None},
+    ]))
+    assert _pairs(r) == {("greet", "ask_dob"), ("ask_dob", "done")}
+    assert not any(e["type"] == "default" for e in r["edges"])
+
+
+def test_a_default_naming_nothing_real_is_still_an_error():
+    assert "points to unknown step 'nowhere'" in _errors(_flow([
+        {"id": "a", "kind": "branch", "default": "nowhere"}, {"id": "b", "kind": "end"},
+    ]))
+
+
 @pytest.mark.parametrize("event", ["on_decline", "on_exhaust"])
 def test_answer_goto(event):
     r = _parse(_flow([

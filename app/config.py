@@ -174,6 +174,26 @@ NATIVE_WS_SETTLE_S: float = env_float("NATIVE_WS_SETTLE_S", 4.0)
 NATIVE_WS_AUDIO_QUIET_S: float = env_float("NATIVE_WS_AUDIO_QUIET_S", 1.0)
 NATIVE_WS_MAX_OUTPUT_S: float = env_float("NATIVE_WS_MAX_OUTPUT_S", 120.0)
 
+# --- Real-call analysis (call sources) ---------------------------------------
+# Call sources themselves (URL, format, token) are set up per agent in the UI and saved in
+# the database; only these generic limits live here.
+# Per-request timeout when fetching recorded calls from a call source, seconds.
+CALL_SOURCE_TIMEOUT_S: float = env_float("CALL_SOURCE_TIMEOUT_S", 20.0)
+# Most calls one import may analyse, and the most recent calls listed for picking.
+CALL_IMPORT_MAX_CALLS: int = env_int("CALL_IMPORT_MAX_CALLS", 50)
+CALL_SOURCE_LIST_LIMIT: int = env_int("CALL_SOURCE_LIST_LIMIT", 60)
+# How many calls are fetched from the call source at the same time during an import.
+CALL_IMPORT_FETCH_CONCURRENCY: int = env_int("CALL_IMPORT_FETCH_CONCURRENCY", 5)
+# How much of the agent's uploaded docs, and of its flow, the Judge and the fixer are given
+# when grading a real call (characters). The docs stored on the agent may be longer.
+CALL_JUDGE_DOCS_MAX_CHARS: int = env_int("CALL_JUDGE_DOCS_MAX_CHARS", 12000)
+CALL_JUDGE_FLOW_MAX_CHARS: int = env_int("CALL_JUDGE_FLOW_MAX_CHARS", 8000)
+# How much of a real call's per-turn trace summary the Judge sees (characters). Every
+# agent turn gets one short line; only beyond this is the middle of the call dropped.
+CALL_JUDGE_TRACE_MAX_CHARS: int = env_int("CALL_JUDGE_TRACE_MAX_CHARS", 8000)
+# Most characters of docs kept per agent (matches the UI's knowledge upload limit).
+AGENT_KNOWLEDGE_MAX_CHARS: int = env_int("AGENT_KNOWLEDGE_MAX_CHARS", 60000)
+
 # --- Flow-based testing ------------------------------------------------------
 FLOW_DEFAULT_MAX_SCENARIOS: int = env_int("FLOW_DEFAULT_MAX_SCENARIOS", 20)
 FLOW_HARD_MAX_SCENARIOS: int = env_int("FLOW_HARD_MAX_SCENARIOS", 50)

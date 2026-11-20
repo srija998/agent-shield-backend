@@ -173,13 +173,17 @@ def insert_run(
     agent_id: int,
     group_id: int | None = None,
     customer_agent_id: int | None = None,
+    source: str = "test",
 ) -> int:
-    """One run against one agent. `group_id` ties it to the batch it was launched with."""
+    """One run against one agent. `group_id` ties it to the batch it was launched with.
+
+    `source` is "test" for a crash-test run and "imported" for recorded real calls pulled
+    from a call source (app.core.call_import)."""
     conn = get_conn()
     cur = conn.execute(
-        """INSERT INTO runs (agent_id, status, started_at, group_id, customer_agent_id)
-           VALUES (%s, 'running', %s, %s, %s) RETURNING id""",
-        (agent_id, now_iso(), group_id, customer_agent_id),
+        """INSERT INTO runs (agent_id, status, started_at, group_id, customer_agent_id, source)
+           VALUES (%s, 'running', %s, %s, %s, %s) RETURNING id""",
+        (agent_id, now_iso(), group_id, customer_agent_id, source),
     )
     run_id = cur.fetchone()["id"]
     conn.commit()
@@ -300,11 +304,15 @@ def replace_scenarios(run_id: int, scenarios: list[dict]) -> list[int]:
     return ids
 
 
-def insert_conversation(run_id: int, scenario_id: int) -> int:
+def insert_conversation(
+    run_id: int, scenario_id: int, imported_call_id: int | None = None
+) -> int:
+    """`imported_call_id` links an analysis of a real call to that call's record."""
     conn = get_conn()
     cur = conn.execute(
-        "INSERT INTO conversations (run_id, scenario_id) VALUES (%s, %s) RETURNING id",
-        (run_id, scenario_id),
+        """INSERT INTO conversations (run_id, scenario_id, imported_call_id)
+           VALUES (%s, %s, %s) RETURNING id""",
+        (run_id, scenario_id, imported_call_id),
     )
     cid = cur.fetchone()["id"]
     conn.commit()
@@ -467,6 +475,16 @@ def build_conversation_payload(conversation_id: int) -> dict | None:
             "content": m["content"], "trace": trace,
         })
 
+    call = None
+    if conv.get("imported_call_id"):
+        row = get_imported_call(conv["imported_call_id"])
+        if row:
+            call = {k: row[k] for k in (
+                "external_id", "started_at", "ended_at", "duration_s", "flow",
+                "flow_version", "direction", "language", "transport", "end_status",
+                "disposition",
+            )}
+
     scores = None
     if conv.get("scores_json"):
         try:
@@ -481,6 +499,9 @@ def build_conversation_payload(conversation_id: int) -> dict | None:
         "test_type": scenario.get("test_type"),
         "assigned_fault": scenario.get("assigned_fault"),
         "expected_behavior": scenario.get("expected_behavior"),
+        # The source system's call id + the call's facts, for an analysed real call.
+        "external_ref": (call or {}).get("external_id"),
+        "call": call,
         "verdict": conv.get("verdict"),
         "severity": conv.get("severity"),
         "recovered": (None if conv.get("recovered") is None else bool(conv["recovered"])),
@@ -886,3 +907,167 @@ def list_flow_scenarios(flow_id: int) -> list[dict]:
     conn.close()
     return rows
 
+
+# ---------------------------------------------------------------------------
+# Call sources — where an agent's recorded real calls live (one per agent)
+# ---------------------------------------------------------------------------
+def get_call_source(source_id: int) -> dict | None:
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM call_sources WHERE id = %s", (source_id,)).fetchone()
+    conn.close()
+    return row
+
+
+def get_call_source_for_agent(agent_id: int) -> dict | None:
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM call_sources WHERE agent_id = %s", (agent_id,)
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def upsert_call_source(
+    agent_id: int, name: str, base_url: str, token: str | None,
+    list_path: str, call_path: str, mapping: dict, headers: dict | None = None,
+) -> dict:
+    """Create or replace the agent's call source. `token=None` keeps the saved token, so
+    editing the name, URL, paths or mapping never makes the user paste the token again."""
+    now = now_iso()
+    conn = get_conn()
+    row = conn.execute(
+        """INSERT INTO call_sources
+               (agent_id, name, base_url, token, list_path, call_path, mapping_json,
+                headers_json, created_at, updated_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+           ON CONFLICT (agent_id) DO UPDATE SET
+               name = EXCLUDED.name,
+               base_url = EXCLUDED.base_url,
+               token = COALESCE(EXCLUDED.token, call_sources.token),
+               list_path = EXCLUDED.list_path,
+               call_path = EXCLUDED.call_path,
+               mapping_json = EXCLUDED.mapping_json,
+               headers_json = EXCLUDED.headers_json,
+               updated_at = EXCLUDED.updated_at
+           RETURNING *""",
+        (agent_id, name, base_url, token, list_path, call_path, _json.dumps(mapping),
+         _json.dumps(headers or {}), now, now),
+    ).fetchone()
+    conn.commit()
+    conn.close()
+    return row
+
+
+def delete_call_source(agent_id: int) -> bool:
+    conn = get_conn()
+    cur = conn.execute("DELETE FROM call_sources WHERE agent_id = %s", (agent_id,))
+    conn.commit()
+    conn.close()
+    return cur.rowcount > 0
+
+
+def list_call_sources() -> list[dict]:
+    """Every call source with its agent's name and kind, newest first."""
+    conn = get_conn()
+    rows = conn.execute(
+        """SELECT cs.*, a.name AS agent_name, a.kind AS agent_kind
+           FROM call_sources cs JOIN agents a ON a.id = cs.agent_id
+           ORDER BY cs.updated_at DESC"""
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def get_agent_by_name_and_kind(name: str, kind: str) -> dict | None:
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM agents WHERE lower(name) = lower(%s) AND kind = %s ORDER BY id LIMIT 1",
+        (name, kind),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+# ---------------------------------------------------------------------------
+# Imported real calls — one record per call per agent; each analysis links to it
+# ---------------------------------------------------------------------------
+IMPORTED_CALL_COLUMNS = (
+    "started_at", "ended_at", "duration_s", "flow", "flow_version", "direction",
+    "language", "transport", "end_status", "disposition", "fields_json", "people_hidden",
+)
+
+
+def upsert_imported_call(
+    agent_id: int, external_id: str, call_source_id: int | None,
+    source_format: str | None, facts: dict,
+) -> int:
+    """Create the call's record, or refresh it when the call is analysed again.
+
+    Unique on (agent_id, external_id): re-importing a call never creates a second record.
+    `facts` holds IMPORTED_CALL_COLUMNS (already redacted). Returns the record id.
+    """
+    now = now_iso()
+    cols = ", ".join(IMPORTED_CALL_COLUMNS)
+    placeholders = ", ".join(["%s"] * len(IMPORTED_CALL_COLUMNS))
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in IMPORTED_CALL_COLUMNS)
+    conn = get_conn()
+    row = conn.execute(
+        f"""INSERT INTO imported_calls
+               (agent_id, external_id, call_source_id, source_format, {cols},
+                imported_at, last_imported_at)
+            VALUES (%s, %s, %s, %s, {placeholders}, %s, %s)
+            ON CONFLICT (agent_id, external_id) DO UPDATE SET
+               call_source_id = EXCLUDED.call_source_id,
+               source_format = EXCLUDED.source_format,
+               {updates},
+               last_imported_at = EXCLUDED.last_imported_at
+            RETURNING id""",
+        (agent_id, external_id, call_source_id, source_format,
+         *(facts.get(c) for c in IMPORTED_CALL_COLUMNS), now, now),
+    ).fetchone()
+    conn.commit()
+    conn.close()
+    return row["id"]
+
+
+def get_imported_call(imported_call_id: int) -> dict | None:
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM imported_calls WHERE id = %s", (imported_call_id,)
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def imported_call_history(agent_id: int, external_ids: list[str]) -> dict[str, dict]:
+    """For each call id already analysed for this agent: how many times, and the latest
+    finished verdict, and the run holding that verdict (its saved report). Calls never
+    analysed are absent."""
+    if not external_ids:
+        return {}
+    conn = get_conn()
+    rows = conn.execute(
+        """SELECT ic.external_id,
+                  COUNT(c.id) AS times_analysed,
+                  (ARRAY_AGG(c.verdict ORDER BY c.id DESC)
+                     FILTER (WHERE c.verdict IS NOT NULL))[1] AS last_verdict,
+                  (ARRAY_AGG(c.severity ORDER BY c.id DESC)
+                     FILTER (WHERE c.verdict IS NOT NULL))[1] AS last_severity,
+                  (ARRAY_AGG(c.run_id ORDER BY c.id DESC)
+                     FILTER (WHERE c.verdict IS NOT NULL))[1] AS last_run_id
+           FROM imported_calls ic
+           LEFT JOIN conversations c ON c.imported_call_id = ic.id
+           WHERE ic.agent_id = %s AND ic.external_id = ANY(%s)
+           GROUP BY ic.external_id""",
+        (agent_id, list(external_ids)),
+    ).fetchall()
+    conn.close()
+    return {r["external_id"]: dict(r) for r in rows}
+
+
+def get_run_source(run_id: int) -> str:
+    """'test' or 'imported'. 'test' for an unknown run, the column's own default."""
+    conn = get_conn()
+    row = conn.execute("SELECT source FROM runs WHERE id = %s", (run_id,)).fetchone()
+    conn.close()
+    return (row or {}).get("source") or "test"
