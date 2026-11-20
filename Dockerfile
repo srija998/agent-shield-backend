@@ -30,6 +30,12 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+# Pull in Debian security patches newer than the base image (e.g. zlib), so the image
+# scan doesn't fail on OS packages that already have a fix.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
+
 # Unprivileged user to run as. Nothing in the app writes to disk.
 RUN useradd --create-home --uid 10001 app
 
