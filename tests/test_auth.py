@@ -1,4 +1,5 @@
 """API-token auth (app/auth.py): token parsing, the dependency, and /auth/me."""
+import base64
 import hashlib
 
 import pytest
@@ -9,7 +10,9 @@ import app.auth as auth
 
 TOKEN = "ash_test-token-0123456789"
 DIGEST = hashlib.sha256(TOKEN.encode()).hexdigest()
-OPENSSL_TOKEN = "q8Zr3J0x7nqkS1vY+o/2bJ5m0H4cT9wQe6dLpA1uVfI="  # openssl rand -base64 32 shape
+# Same shape as `openssl rand -base64 32` (44 chars, may contain + / =), built at run time
+# from fixed bytes so no secret-looking literal sits in the source for secret scanners.
+OPENSSL_TOKEN = base64.b64encode(bytes(range(200, 232))).decode()
 
 
 def test_parse_token_hashes_names_and_skips_bad_entries():
