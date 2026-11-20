@@ -368,6 +368,8 @@ def _report_payload(run: dict) -> dict:
         "conversations": [c for c in conversations if c],
         # Dry run: an LLM played the agent, so these results are a prediction.
         "simulated": is_mock(get_agent(run["agent_id"])),
+        # Recorded real calls imported from a call source, personal details hidden.
+        "imported": run.get("source") == "imported",
     }
 
 

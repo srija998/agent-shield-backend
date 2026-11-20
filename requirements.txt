@@ -11,3 +11,7 @@ pyyaml
 temporalio
 websockets
 twilio
+# Hides patient details in imported real calls before they are judged or stored
+# (app/core/redact.py). The small spaCy English model is pinned so Docker gets it too.
+presidio-analyzer
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl

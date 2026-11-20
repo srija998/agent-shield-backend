@@ -289,6 +289,33 @@ def finalize_run(run_id: int) -> dict:
     return {**result, "status": status}
 
 
+# ---------------------------------------------------------------------------
+# Real-call analysis (CallAnalysisWorkflow)
+# ---------------------------------------------------------------------------
+@activity.defn
+async def group_run_failures(run_id: int) -> list[dict]:
+    """DB + LLM. Cluster the run's explained failures into repeated problems.
+
+    Returns the groups instead of writing them, so finalize_imported_run can store them
+    in the same write that marks the run done — the report never shows "done" without them.
+    """
+    from app.core.call_import import group_failures
+
+    return await group_failures(run_id)
+
+
+@activity.defn
+def finalize_imported_run(run_id: int, failure_groups: list[dict]) -> dict:
+    """SYNC ACTIVITY. Score an imported run, add its failure groups, and mark it done.
+
+    No reachability check: the calls already happened, so there is no endpoint to reach.
+    """
+    result = compute(run_id)
+    breakdown = {**result["breakdown"], "failure_groups": failure_groups}
+    update_run(run_id, breakdown_json=_json.dumps(breakdown), status="done", finished=True)
+    return {**result, "breakdown": breakdown, "status": "done"}
+
+
 @activity.defn
 def fail_run(run_id: int) -> None:
     """SYNC ACTIVITY. Mark a run as errored so it never hangs in 'running'."""

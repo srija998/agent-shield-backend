@@ -40,7 +40,9 @@ from temporalio.common import RetryPolicy
 from app.core.activities import (
     explain_conversation_by_id,
     fail_run,
+    finalize_imported_run,
     finalize_run,
+    group_run_failures,
     judge_conversation_by_id,
     list_conversation_ids,
     list_failed_conversation_ids,
@@ -156,6 +158,13 @@ _OPTIONS: dict[str, dict[str, Any]] = {
         "schedule_to_close_timeout": timedelta(minutes=2),
         "retry_policy": _DB,
     },
+    "finalize_imported_run": {
+        # idempotency: VERIFIED by construction — the same pure score as finalize_run plus
+        # the failure groups passed in, written in one UPDATE. A repeat rewrites them.
+        "start_to_close_timeout": timedelta(seconds=30),
+        "schedule_to_close_timeout": timedelta(minutes=2),
+        "retry_policy": _DB,
+    },
     "fail_run": {
         # idempotency: a single UPDATE to fixed values. Repeating it only rewrites
         # finished_at, which no logic reads for correctness.
@@ -177,6 +186,12 @@ _OPTIONS: dict[str, dict[str, Any]] = {
     "judge_conversation_by_id": {
         # idempotency: VERIFIED by construction — one UPDATE of the verdict columns on one
         # conversation. A retry overwrites its own previous verdict; it cannot accumulate.
+        "start_to_close_timeout": timedelta(minutes=2),
+        "schedule_to_close_timeout": timedelta(minutes=10),
+        "retry_policy": _LLM,
+    },
+    "group_run_failures": {
+        # idempotency: writes nothing — returns the groups for finalize_imported_run.
         "start_to_close_timeout": timedelta(minutes=2),
         "schedule_to_close_timeout": timedelta(minutes=10),
         "retry_policy": _LLM,
@@ -266,4 +281,6 @@ ALL_ACTIVITIES: list[Callable[..., Any]] = [
     finalize_run,
     fail_run,
     load_replay_context,
+    group_run_failures,
+    finalize_imported_run,
 ]

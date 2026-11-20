@@ -427,7 +427,9 @@ def modular_step_transitions(
                     meta["when"] = str(case["when"])
                 emit(step_id, case["goto"], meta, f"cases[{i}].goto")
 
-        if "default" in step:
+        # An explicit `default: null` (exported flows often write every key) means "no
+        # default", exactly like leaving the key out — not a transition to nowhere.
+        if step.get("default") is not None:
             emit(step_id, step["default"], {"type": "default", "label": "default"}, "default")
 
         answer = step.get("answer")
