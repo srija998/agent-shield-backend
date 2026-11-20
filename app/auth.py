@@ -1,12 +1,20 @@
 """API-token authentication.
 
-DevOps creates a token with `python scripts/create_api_token.py <name>`, hands the token to
-the person, and puts only its SHA-256 hash in the API_TOKEN_HASHES env var (a Kubernetes
-Secret in production). The API never stores or logs a raw token.
+DevOps creates tokens and gives one to each person. The backend learns about them from
+either (or both) of two env vars, normally set from a Kubernetes Secret:
+
+  API_TOKENS        — the tokens themselves, comma-separated. Simplest: e.g. paste the
+                      output of `openssl rand -base64 32`.
+  API_TOKEN_HASHES  — "name:sha256hex" entries, from `python scripts/create_api_token.py
+                      <name>`. Safer if the config leaks: only fingerprints are stored.
 
 Every request (except /health, /ready, /twilio/* and CORS preflights) must send
-`Authorization: Bearer <token>`. When API_TOKEN_HASHES is empty, auth is OFF — handy for
-local dev — and a warning is logged at startup.
+`Authorization: Bearer <token>`. Tokens are compared by SHA-256 hash in constant time, and
+the API never logs a token.
+
+Neither var set → auth is OFF (local dev) and a warning is logged at startup. Set but
+with no usable entry → auth stays ON and every request is refused (fail closed), so a
+config mistake never opens the API to everyone.
 """
 import hashlib
 import hmac
@@ -14,12 +22,18 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app.config import API_TOKEN_HASHES
+from app.config import API_TOKEN_HASHES, API_TOKENS
 
 log = logging.getLogger(__name__)
 
 # Token hashes are 64 lowercase hex characters (SHA-256).
 _HEX64 = set("0123456789abcdef")
+# Shorter plain tokens are refused: easy to guess. `openssl rand -base64 32` gives 44.
+MIN_TOKEN_LENGTH = 16
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def parse_token_hashes(entries: list[str]) -> dict[str, str]:
@@ -38,15 +52,28 @@ def parse_token_hashes(entries: list[str]) -> dict[str, str]:
     return out
 
 
-_TOKENS: dict[str, str] = parse_token_hashes(API_TOKEN_HASHES)
+def parse_plain_tokens(tokens: list[str]) -> dict[str, str]:
+    """`["tok1", "tok2"]` -> {hash: "api-token-N"}. Too-short tokens are skipped."""
+    out: dict[str, str] = {}
+    for i, token in enumerate(tokens):
+        if len(token) < MIN_TOKEN_LENGTH:
+            log.error(
+                "API_TOKENS entry #%d is shorter than %d characters; ignored",
+                i + 1, MIN_TOKEN_LENGTH,
+            )
+            continue
+        out[hash_token(token)] = f"api-token-{i + 1}"
+    return out
 
 
-def hash_token(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+# Whether any token config was given at all — decides auth ON/OFF, even if every entry
+# turned out to be unusable.
+_CONFIGURED: bool = bool(API_TOKEN_HASHES or API_TOKENS)
+_TOKENS: dict[str, str] = {**parse_plain_tokens(API_TOKENS), **parse_token_hashes(API_TOKEN_HASHES)}
 
 
 def auth_enabled() -> bool:
-    return bool(_TOKENS)
+    return _CONFIGURED or bool(_TOKENS)
 
 
 def token_name(token: str) -> str | None:
@@ -88,7 +115,15 @@ def me(name: str = Depends(require_token)) -> dict:
 
 
 def log_auth_mode() -> None:
-    if auth_enabled():
-        log.info("API token auth is ON (%d token(s) configured)", len(_TOKENS))
+    if not auth_enabled():
+        log.warning(
+            "API_TOKENS and API_TOKEN_HASHES are empty: API token auth is OFF — "
+            "anyone can call the API"
+        )
+    elif not _TOKENS:
+        log.error(
+            "API token auth is ON but no configured token is usable — every request will "
+            "be refused. Check API_TOKENS / API_TOKEN_HASHES."
+        )
     else:
-        log.warning("API_TOKEN_HASHES is empty: API token auth is OFF — anyone can call the API")
+        log.info("API token auth is ON (%d token(s) configured)", len(_TOKENS))
