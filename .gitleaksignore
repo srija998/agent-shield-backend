@@ -1,0 +1,5 @@
+# gitleaks findings reviewed and confirmed NOT to be secrets. One fingerprint per line
+# (commit:file:rule:line), as gitleaks prints it.
+
+# Made-up test token in tests/test_auth.py (replaced by a run-time value in a later commit).
+7743ab633d74fa7ea6f122b7b9e263ca2c9de4f1:tests/test_auth.py:generic-api-key:12
