@@ -21,7 +21,10 @@ this repo's root (there is no `backend/` folder any more — old comments that s
 - **Execution:** **Temporal**. Every run is a workflow (`app/temporal/workflows.py`:
   `AgentTestWorkflow`, `RunGroupWorkflow`); every I/O step is an activity
   (`app/core/activities.py`). Worker: `python -m app.temporal.worker`. Without a reachable
-  Temporal server, `POST /runs` returns 503.
+  Temporal server, `POST /runs` returns 503. Outside callers (Maya's self-healing loop) start
+  `AgentShieldTestWorkflow` directly and get the result back; batch setup is shared with
+  `/runs` in `app/core/launch.py`. Every protected workflow first checks a signed proof of the
+  caller's API token (`app/temporal/auth.py`, same token list as the HTTP login).
 - **LLM:** OpenAI async client, isolated in `app/core/llm.py` — the ONLY module that imports
   `openai`. All model calls go through `app.core.llm.chat()`; use `json_mode=True` for
   structured output. Roles: scenario generation, Judge, Explain+Fix, auto-discovery, AI

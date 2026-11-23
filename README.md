@@ -292,6 +292,57 @@ Alembic's connection layer — the app still uses raw SQL through `psycopg` (`ap
 - The Judge and the fixer are given the agent's own description, so prompts stay
   domain-neutral rather than assuming customer support.
 
+## Calling AgentShield through Temporal (e.g. Maya's self-healing loop)
+Besides the HTTP API, another service can start a test directly through Temporal and get the
+result back when it finishes, with no polling.
+- **Workflow:** `AgentShieldTestWorkflow` on task queue `agentshield` (`TEMPORAL_TASK_QUEUE`).
+  Input: `{"agent_id", "customer_agent_id"?, "tests"?, "guidance"?, "knowledge"?,
+  "scenarios"?}`. Result: `run_id`, `group_id`, `status`, `reliability_score`, `total`,
+  `passed`, `failed`, `failures` (each with `scenario`, `cause`, `suggested_fix`,
+  `evidence`), and `suite`. Pass `suite` back as `scenarios` to test the next attempt with the
+  same test cases. Query `progress` for `{"stage", "group_id", "run_id"}` while it runs.
+- **Same API tokens as the HTTP login.** The caller signs each workflow start with its token
+  (`app/temporal/auth.py`; the token itself is never sent or stored in Temporal), and the
+  worker checks it against `API_TOKENS` / `API_TOKEN_HASHES` before any protected workflow
+  runs, including workflows started by another workflow. The API and the worker must have the
+  same token settings. Both empty = no check (local dev), as with the HTTP login.
+- **How a caller signs** (only needs `temporalio`; the format must match exactly):
+  ```python
+  import hashlib, hmac, time
+  import temporalio.client, temporalio.converter
+
+  def make_proof(token: str, workflow_id: str) -> dict:
+      ts = int(time.time())
+      key = hashlib.sha256(token.encode()).hexdigest().encode()
+      sig = hmac.new(key, f"v1|{workflow_id}|{ts}".encode(), hashlib.sha256).hexdigest()
+      return {"v": "v1", "wf": workflow_id, "ts": ts, "sig": sig}
+
+  class AgentShieldAuth(temporalio.client.Interceptor):
+      def __init__(self, token: str):
+          self.token = token
+
+      def intercept_client(self, next):
+          token = self.token
+
+          class _Out(temporalio.client.OutboundInterceptor):
+              async def start_workflow(self, input):
+                  payload = temporalio.converter.default().payload_converter.to_payloads(
+                      [make_proof(token, input.id)])[0]
+                  input.headers = {**input.headers, "agentshield-auth": payload}
+                  return await super().start_workflow(input)
+
+          return _Out(next)
+
+  client = await temporalio.client.Client.connect(
+      "localhost:7233", interceptors=[AgentShieldAuth(token)])
+  result = await client.execute_workflow(
+      "AgentShieldTestWorkflow", {"agent_id": 7, "tests": ["support"]},
+      id=f"maya-test-{uuid.uuid4()}", task_queue="agentshield")
+  ```
+  If the caller is itself a Temporal workflow, start AgentShield from one of its activities
+  (with a long timeout and heartbeats), so AgentShield's workflow is the start of its chain.
+- Long voice calls: `play_voice_scenario` heartbeats every 10 s and may run up to 20 minutes.
+
 ## Demo safety
 - **View sample report** shows a pre-baked report with no backend/OpenAI needed — insurance
   against a flaky network mid-demo (`GET /runs/demo/report`, `app/demo_report.py`).
