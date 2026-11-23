@@ -1,5 +1,8 @@
 """Temporal workflows — the durable form of the orchestration in app.core.orchestrator.
 
+    AgentShieldTestWorkflow  the public entry point for callers that use Temporal
+                         directly (e.g. Maya's self-healing loop): sets up a run, tests
+                         one agent through RunGroupWorkflow, returns the result.
     RunGroupWorkflow     parent: one "Run Selected Agents" click. Starts one child per
                          agent, bounded by agent_concurrency, and waits for them all.
     AgentTestWorkflow    child: one agent, one run. The same six stages as `start_run`.
@@ -30,6 +33,8 @@ from temporalio.common import RetryPolicy
 
 with workflow.unsafe.imports_passed_through():
     from app.core.activities import (
+        build_report,
+        create_test_batch,
         explain_conversation_by_id,
         fail_run,
         finalize_imported_run,
@@ -411,3 +416,92 @@ class CallAnalysisWorkflow:
         except Exception:
             await workflow.execute_activity(fail_run, inp.run_id, **options_for(fail_run))
             raise
+
+
+# ---------------------------------------------------------------------------
+# Public entry point for Temporal callers
+# ---------------------------------------------------------------------------
+@dataclass
+class AgentShieldRequest:
+    """What a Temporal caller (e.g. Maya's self-healing loop) asks AgentShield to do.
+
+    A plain dict with these keys works too: Temporal's JSON converter fills the dataclass.
+    The caller's API token is NOT part of this. It travels as a signed header
+    (app.temporal.auth.AgentShieldAuthInterceptor).
+    """
+    agent_id: int
+    customer_agent_id: int | None = None
+    # Test categories to generate when no suite is given (same as POST /runs "tests").
+    tests: list[str] = field(default_factory=list)
+    guidance: str = ""
+    knowledge: str = ""
+    # A suite to run as is. Pass the previous result's "suite" back here to test the next
+    # attempt with the same scenarios; leave empty to generate a fresh suite.
+    scenarios: list[dict] | None = None
+
+
+@workflow.defn
+class AgentShieldTestWorkflow:
+    """Test one agent and return the score, the failures and their suggested fixes.
+
+    The same pipeline as POST /runs (create the run, then RunGroupWorkflow ->
+    AgentTestWorkflow: play -> judge -> explain + fix -> score), wrapped so a caller gets
+    the result back directly instead of polling the HTTP API. Returns
+    app.core.report.result_summary's dict plus `group_id`.
+
+    Before any of it runs, the worker checks the caller's API token
+    (app.temporal.auth.AuthWorkerInterceptor). A request that can never succeed (unknown
+    agent, invalid suite) fails the workflow with the reason as the error message.
+
+    `progress` can be queried at any time: {"stage", "group_id", "run_id"}.
+    """
+
+    def __init__(self) -> None:
+        self._stage = "starting"
+        self._group_id: int | None = None
+        self._run_id: int | None = None
+
+    @workflow.query
+    def progress(self) -> dict:
+        return {"stage": self._stage, "group_id": self._group_id, "run_id": self._run_id}
+
+    @workflow.run
+    async def run(self, req: AgentShieldRequest) -> dict:
+        self._stage = "creating run"
+        batch = await workflow.execute_activity(
+            create_test_batch,
+            {
+                "agent_id": req.agent_id,
+                "customer_agent_id": req.customer_agent_id,
+                "tests": list(req.tests),
+                "guidance": req.guidance,
+                "knowledge": req.knowledge,
+                "scenarios": req.scenarios,
+            },
+            **options_for(create_test_batch),
+        )
+        self._group_id = batch["group_id"]
+        self._run_id = batch["runs"][0]["run_id"]
+
+        self._stage = "testing"
+        # RunGroupWorkflow never raises for a failed agent test: it marks the run errored
+        # and reports it, so the report below is always built.
+        await workflow.execute_child_workflow(
+            RunGroupWorkflow.run,
+            RunGroupInput(
+                group_id=self._group_id,
+                targets=[AgentTestInput(**inp) for inp in batch["agent_inputs"]],
+                agent_concurrency=batch["agent_concurrency"],
+            ),
+            # Same id scheme as POST /runs, so the Temporal UI reads the same either way.
+            id=f"agentshield-run-group-{self._group_id}",
+            task_queue=workflow.info().task_queue,
+            retry_policy=RetryPolicy(maximum_attempts=1),
+        )
+
+        self._stage = "building report"
+        result = await workflow.execute_activity(
+            build_report, self._run_id, **options_for(build_report)
+        )
+        self._stage = "done"
+        return {**result, "group_id": self._group_id}

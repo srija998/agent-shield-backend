@@ -27,10 +27,12 @@ Nothing here decides *when* it runs — that is the orchestrator's job. Every fu
 also callable directly, which is what the current asyncio path still does; @activity.defn
 only attaches metadata.
 """
+import asyncio
 import logging
 import json as _json
 
 from temporalio import activity
+from temporalio.exceptions import ApplicationError
 
 from app.config import MAX_SCENARIOS
 from app.core.adapter import SYSTEM_FAULTS
@@ -125,9 +127,78 @@ def persist_suite(run_id: int, scenarios: list[dict]) -> list[int]:
     return replace_scenarios(run_id, scenarios)
 
 
+@activity.defn
+def create_test_batch(request: dict) -> dict:
+    """SYNC ACTIVITY. Check one test request and create its group and run rows.
+
+    The setup step of AgentShieldTestWorkflow — the same checks and writes as POST /runs
+    (app.core.launch.create_batch). `request` holds agent_id, customer_agent_id, tests,
+    guidance, knowledge and scenarios. Returns create_batch's dict.
+
+    Tagged with this workflow run's id, so a retry after a crash finds the batch it
+    already created instead of making a second one. A request that can never succeed
+    (unknown agent, empty suite) fails non-retryable with the reason as the message.
+
+    The reviewed suite is NOT saved into the agent's test-case library: saving replaces
+    that whole library, which a caller running tests should not do as a side effect.
+    """
+    from app.core.launch import LaunchError, Target, create_batch
+
+    target = Target(
+        agent_id=request["agent_id"],
+        customer_agent_id=request.get("customer_agent_id"),
+        scenarios=request.get("scenarios") or None,
+    )
+    try:
+        return create_batch(
+            [target],
+            request.get("tests") or [],
+            request.get("guidance") or "",
+            request.get("knowledge") or "",
+            request_id=f"temporal:{activity.info().workflow_run_id}",
+            save_suites=False,
+        )
+    except LaunchError as e:
+        raise ApplicationError(e.detail, type="BadRequest", non_retryable=True) from None
+
+
+@activity.defn
+def build_report(run_id: int) -> dict:
+    """SYNC ACTIVITY. The short result a Temporal caller gets: score, failures with cause
+    and suggested fix, and the suite that ran (app.core.report.result_summary)."""
+    from app.core.report import result_summary
+
+    return result_summary(run_id)
+
+
 # ---------------------------------------------------------------------------
 # Execution
 # ---------------------------------------------------------------------------
+# How often a long voice call reports "still working" to Temporal. Must stay well under
+# play_voice_scenario's heartbeat_timeout in app.temporal.policies.
+HEARTBEAT_EVERY_S = 10.0
+
+
+async def _with_heartbeat(coro):
+    """Await `coro`, sending an activity heartbeat every HEARTBEAT_EVERY_S meanwhile.
+
+    A heartbeat tells Temporal the activity is alive, so a long phone call can be given a
+    long overall time limit while a worker that died is still noticed within a minute.
+    Outside an activity (tests, direct calls) it just awaits `coro`.
+    """
+    if not activity.in_activity():
+        return await coro
+
+    async def _beat():
+        while True:
+            activity.heartbeat()
+            await asyncio.sleep(HEARTBEAT_EVERY_S)
+
+    beat = asyncio.create_task(_beat())
+    try:
+        return await coro
+    finally:
+        beat.cancel()
 @activity.defn
 async def play_scenario(run_id: int, scenario: dict, agent: dict) -> int:
     """HTTP + LLM + DB. Play one scenario against the agent; returns its conversation id.
@@ -165,8 +236,11 @@ async def play_voice_scenario(run_id: int, scenario: dict, agent: dict) -> int:
     a chance to read native_ws's unprompted opening greeting before generating the AI
     Caller's first line — also unconditional and a no-op for every other protocol, and
     entirely unused by a scripted scenario regardless of protocol.
+
+    Heartbeats while the call runs (see _with_heartbeat): a real phone call with many
+    turns can take far longer than a chat scenario.
     """
-    return await run_scenario(
+    return await _with_heartbeat(run_scenario(
         run_id, scenario, _with_call_variables(agent, scenario),
         idem_key=f"run:{run_id}:scenario:{scenario['_id']}:voice",
         send_fn=call_voice_agent,
@@ -174,7 +248,7 @@ async def play_voice_scenario(run_id: int, scenario: dict, agent: dict) -> int:
         greeting_fn=peek_opening_greeting,
         # Lets a flow scenario stop once the call is over; ignored by every other kind.
         session_ended_fn=voice_session_ended,
-    )
+    ))
 
 
 def _with_call_variables(agent: dict, scenario: dict) -> dict:

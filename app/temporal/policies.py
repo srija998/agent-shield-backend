@@ -27,10 +27,10 @@ pathological retry loop cannot hold a work slot indefinitely. Each cap is set ab
 worst realistic case (attempts x timeout + backoff) with margin, so it never truncates
 legitimate work.
 
-Still deliberately NOT set: ``heartbeat_timeout``. A heartbeat timeout without matching
-``activity.heartbeat()`` calls in the body would fail healthy long activities. When the
-framework starts testing real-time calling agents, `play_scenario` needs to heartbeat
-first; the timeout goes in at the same time, not before.
+``heartbeat_timeout`` is set only on `play_voice_scenario`, the one activity whose body
+heartbeats (app.core.activities._with_heartbeat). A heartbeat timeout without matching
+``activity.heartbeat()`` calls would fail healthy long activities, so it goes on any other
+activity only together with heartbeats in its body.
 """
 from datetime import timedelta
 from typing import Any, Callable
@@ -38,6 +38,8 @@ from typing import Any, Callable
 from temporalio.common import RetryPolicy
 
 from app.core.activities import (
+    build_report,
+    create_test_batch,
     explain_conversation_by_id,
     fail_run,
     finalize_imported_run,
@@ -54,6 +56,7 @@ from app.core.activities import (
     prepare_scenarios,
     replay_scenario,
 )
+from app.temporal.auth import VERIFY_CALLER_OPTIONS, verify_caller
 
 # Errors that will fail identically on every attempt. Temporal matches on the exception
 # class name, so these are strings.
@@ -138,8 +141,24 @@ _OPTIONS: dict[str, dict[str, Any]] = {
         "schedule_to_close_timeout": timedelta(seconds=90),
         "retry_policy": _DB,
     },
+    "build_report": {
+        # idempotency: read-only SELECTs.
+        "start_to_close_timeout": timedelta(seconds=30),
+        "schedule_to_close_timeout": timedelta(minutes=2),
+        "retry_policy": _DB,
+    },
+    "verify_caller": VERIFY_CALLER_OPTIONS,
 
     # ---- writes. Each retries only because its convergence was actually tested. ----
+    "create_test_batch": {
+        # idempotency: by construction. The group and its runs are inserted in ONE
+        # transaction tagged with the workflow run id (db.insert_run_batch, ON CONFLICT
+        # DO NOTHING on run_groups.request_id), so a retry returns the batch the first
+        # attempt made. It saves nothing else (save_suites=False).
+        "start_to_close_timeout": timedelta(seconds=30),
+        "schedule_to_close_timeout": timedelta(minutes=2),
+        "retry_policy": _DB,
+    },
     "persist_suite": {
         # idempotency: VERIFIED. replace_scenarios deletes the run's scenarios before
         # inserting, so calling it twice with the same suite leaves the same row count
@@ -225,12 +244,15 @@ _OPTIONS: dict[str, dict[str, Any]] = {
         # way (conversations.idem_key), so the same guarantees apply (see play_scenario's
         # note above). Phase 2B: each turn now also does a TTS + STT round trip (via
         # app.core.voice_caller) around the same HTTP call chat uses — a few extra
-        # seconds per turn, still comfortably inside this budget for a short scenario.
-        # Revisit if scenarios grow long enough to approach it, or once a real
-        # streaming/telephony transport has different failure characteristics (e.g. it
-        # needs to heartbeat — see the module docstring).
-        "start_to_close_timeout": timedelta(minutes=5),
-        "schedule_to_close_timeout": timedelta(minutes=15),
+        # seconds per turn.
+        #
+        # Long limits because a real phone call (twilio / native_ws, e.g. Maya) can run
+        # many turns of up to TWILIO_CALL_TIMEOUT_S each. The heartbeat (every 10 s, see
+        # app.core.activities._with_heartbeat) keeps that safe: a worker that dies
+        # mid-call is noticed after heartbeat_timeout, not after 20 minutes.
+        "start_to_close_timeout": timedelta(minutes=20),
+        "schedule_to_close_timeout": timedelta(minutes=45),
+        "heartbeat_timeout": timedelta(minutes=1),
         "retry_policy": _EXPENSIVE,
     },
     "replay_scenario": {
@@ -268,6 +290,9 @@ def options_for(activity: Callable[..., Any] | str) -> dict[str, Any]:
 # Every activity the worker registers, so the worker has one source of truth and a policy
 # gap shows up as a startup failure rather than at runtime.
 ALL_ACTIVITIES: list[Callable[..., Any]] = [
+    verify_caller,
+    create_test_batch,
+    build_report,
     load_agent,
     prepare_scenarios,
     persist_suite,

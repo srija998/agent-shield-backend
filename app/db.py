@@ -191,6 +191,57 @@ def insert_run(
     return run_id
 
 
+def insert_run_batch(
+    request_id: str, targets: list[tuple[int, int | None]]
+) -> tuple[int, list[int], bool]:
+    """Create a batch and one run per (agent_id, customer_agent_id), all in ONE transaction,
+    tagged with `request_id`. Returns (group_id, run_ids in target order, created).
+
+    Safe to call again with the same request_id: the batch that call already made is
+    returned with created=False, and nothing new is inserted. This is what lets a Temporal
+    activity retry without duplicating runs. Because the group and its runs commit
+    together, a crash part-way never leaves a group with only some of its runs.
+    """
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """INSERT INTO run_groups (created_at, request_id) VALUES (%s, %s)
+               ON CONFLICT (request_id) DO NOTHING RETURNING id""",
+            (now_iso(), request_id),
+        ).fetchone()
+        if row is None:
+            gid = conn.execute(
+                "SELECT id FROM run_groups WHERE request_id = %s", (request_id,)
+            ).fetchone()["id"]
+            run_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM runs WHERE group_id = %s ORDER BY id", (gid,)
+            ).fetchall()]
+            conn.rollback()
+            return gid, run_ids, False
+        gid = row["id"]
+        run_ids = []
+        for agent_id, customer_agent_id in targets:
+            run_ids.append(conn.execute(
+                """INSERT INTO runs (agent_id, status, started_at, group_id, customer_agent_id, source)
+                   VALUES (%s, 'running', %s, %s, %s, 'test') RETURNING id""",
+                (agent_id, now_iso(), gid, customer_agent_id),
+            ).fetchone()["id"])
+        conn.commit()
+        return gid, run_ids, True
+    finally:
+        conn.close()
+
+
+def get_scenarios_for_run(run_id: int) -> list[dict]:
+    """The run's frozen scenario copies, in the order they were saved."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM scenarios WHERE run_id = %s ORDER BY id", (run_id,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+
 def get_runs_for_group(group_id: int) -> list[dict]:
     """Every run in a batch, oldest first, with the agent and customer names joined in.
 

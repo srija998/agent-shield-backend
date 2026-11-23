@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from app.config import CORS_ALLOWED_ORIGINS, SEED_SAMPLE_DATA
 from app.db_migrations import ensure_schema_current
 from app.auth import log_auth_mode
+from app.temporal.auth import CallerTokenMiddleware
 from app.logging_config import configure_logging
 
 configure_logging()
@@ -24,6 +25,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Remembers the request's bearer token so the API's Temporal client can sign workflow
+# starts with it (app.temporal.auth). It checks nothing: require_token still does that.
+app.add_middleware(CallerTokenMiddleware)
 
 
 @app.on_event("startup")

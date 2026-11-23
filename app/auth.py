@@ -86,6 +86,34 @@ def token_name(token: str) -> str | None:
     return found
 
 
+def sign_with_token(token: str, message: str) -> str:
+    """HMAC-SHA256 of `message`, keyed by the token's SHA-256 fingerprint.
+
+    Lets a caller prove it holds a token without sending the token itself: used for
+    Temporal (app.temporal.auth), where everything sent is stored in workflow history.
+    Keyed by the fingerprint, not the raw token, so the server can check it with only
+    API_TOKEN_HASHES configured.
+    """
+    return hmac.new(
+        hash_token(token).encode("ascii"), message.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def token_name_from_signature(message: str, signature: str) -> str | None:
+    """The name of the configured token that produced `signature` for `message`, else None.
+
+    The counterpart of sign_with_token. Every configured token is tried, in constant time
+    per comparison. Note: this makes a token's fingerprint enough to sign with, so treat
+    API_TOKEN_HASHES as a secret (it already lives in .env / a Kubernetes Secret).
+    """
+    found = None
+    for known, name in _TOKENS.items():
+        expected = hmac.new(known.encode("ascii"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected, signature):
+            found = name
+    return found
+
+
 def require_token(request: Request) -> str:
     """FastAPI dependency: the caller's token name, or 401. Allows everything when auth
     is off."""

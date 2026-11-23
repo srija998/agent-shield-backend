@@ -340,7 +340,7 @@ async def run_node_test(flow_id: int, node_id: str, test_id: int) -> dict:
     This is a batch of one — the same pattern POST /runs already uses for a single
     agent (app.routers.runs.create_run) — submitting the identical RunGroupWorkflow /
     AgentTestWorkflow every other run goes through. It deliberately does NOT call
-    app.routers.runs._launch_group: that helper also re-persists its target's reviewed
+    app.core.launch.create_batch (used by app.routers.runs): that helper also re-persists its target's reviewed
     suite via replace_test_cases, which REPLACES a customer-agent's entire test_cases
     library. That is correct when reviewing/saving a whole suite on the dashboard, but
     would silently delete every other saved test case for this agent the first time

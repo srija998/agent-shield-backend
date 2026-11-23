@@ -8,10 +8,10 @@ It needs a Temporal server to poll:
 
 The worker is a SEPARATE process from FastAPI on purpose. FastAPI serves requests and
 knows nothing about Temporal; the worker owns execution. Every activity in
-app.core.activities is registered here, and RunGroupWorkflow/AgentTestWorkflow orchestrate
-them. Nothing calls those workflows on the request path yet — FastAPI still runs the
-asyncio orchestrator — so starting or stopping this process does not affect the running
-application.
+app.core.activities is registered here, and the workflows in app.temporal.workflows
+orchestrate them. FastAPI starts RunGroupWorkflow / CallAnalysisWorkflow; outside callers
+such as Maya's self-healing loop start AgentShieldTestWorkflow. Every protected workflow
+first has its caller's API token checked (app.temporal.auth).
 
 Sync vs async activities is the load-bearing detail. Activities whose bodies block on
 psycopg are plain `def`, and Temporal dispatches those to `activity_executor` — a thread
@@ -46,7 +46,13 @@ from app.temporal.health import (
     thread_probe,
 )
 from app.temporal.policies import ALL_ACTIVITIES, options_for
-from app.temporal.workflows import AgentTestWorkflow, CallAnalysisWorkflow, RunGroupWorkflow
+from app.temporal.auth import AuthWorkerInterceptor
+from app.temporal.workflows import (
+    AgentShieldTestWorkflow,
+    AgentTestWorkflow,
+    CallAnalysisWorkflow,
+    RunGroupWorkflow,
+)
 
 from app.logging_config import configure_logging
 
@@ -103,7 +109,7 @@ async def main() -> None:
     )
 
     # Product workflows first, then the disposable wiring/policy probes.
-    workflows = [RunGroupWorkflow, AgentTestWorkflow, CallAnalysisWorkflow]
+    workflows = [AgentShieldTestWorkflow, RunGroupWorkflow, AgentTestWorkflow, CallAnalysisWorkflow]
     probe_workflows = [
         HealthWorkflow, RetryProbeWorkflow, NonRetryableProbeWorkflow,
         ConcurrencyProbeWorkflow,
@@ -126,6 +132,9 @@ async def main() -> None:
         # it. Independent agent-test workflows must be free to interleave here.
         max_concurrent_workflow_tasks=WORKFLOW_TASK_CONCURRENCY,
         activity_executor=activity_executor,
+        # Checks the caller's API token before any protected workflow runs
+        # (app.temporal.auth). Uses the same API_TOKENS / API_TOKEN_HASHES as the API.
+        interceptors=[AuthWorkerInterceptor()],
     )
 
     log.info(

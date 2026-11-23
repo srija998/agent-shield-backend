@@ -107,6 +107,11 @@ TEMPORAL_TLS_CERT_PATH: str = os.getenv("TEMPORAL_TLS_CERT_PATH", "")
 TEMPORAL_TLS_KEY_PATH: str = os.getenv("TEMPORAL_TLS_KEY_PATH", "")
 TEMPORAL_TLS_CA_PATH: str = os.getenv("TEMPORAL_TLS_CA_PATH", "")
 TEMPORAL_TLS_SERVER_NAME: str = os.getenv("TEMPORAL_TLS_SERVER_NAME", "")
+# Workflows started through Temporal carry a signed proof of the caller's API token
+# (app.temporal.auth). The proof names the time it was made; the worker refuses it when
+# that time is more than this many seconds away from when Temporal started the workflow.
+# Allows for clock difference between the caller and the Temporal server.
+TEMPORAL_AUTH_MAX_SKEW_S: float = env_float("TEMPORAL_AUTH_MAX_SKEW_S", 300.0)
 
 # --- Concurrency -------------------------------------------------------------
 # How many agents one batch crash-tests at the same time. Under Temporal this is passed

@@ -16,6 +16,7 @@ import asyncio
 from temporalio.client import Client
 from temporalio.service import TLSConfig
 
+from app.temporal.auth import AgentShieldAuthInterceptor
 from app.config import (
     TEMPORAL_ADDRESS,
     TEMPORAL_API_KEY,
@@ -75,6 +76,9 @@ async def get_client() -> Client:
                 namespace=TEMPORAL_NAMESPACE,
                 tls=tls_config(),
                 api_key=TEMPORAL_API_KEY or None,
+                # Signs every workflow start with the current request's API token, so
+                # the worker can check it (app.temporal.auth).
+                interceptors=[AgentShieldAuthInterceptor()],
             )
     return _client
 

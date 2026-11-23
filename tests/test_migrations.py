@@ -247,3 +247,38 @@ def test_call_source_headers_migration(scratch_db_url):
         assert conn.execute("SELECT headers_json FROM call_sources").fetchone() == ("{}",)
     command.downgrade(alembic_config(scratch_db_url), "0004")
     assert "headers_json" not in _columns(scratch_db_url, "call_sources")
+
+
+def test_run_group_request_id_makes_batch_insert_idempotent(scratch_db_url, monkeypatch):
+    """0006 adds run_groups.request_id; insert_run_batch with the same request id returns
+    the batch it already made instead of inserting a second one (a retried Temporal
+    activity relies on this). Downgrading to 0005 drops the column."""
+    from alembic import command
+
+    from app import db
+
+    upgrade_to_head(scratch_db_url)
+    assert "request_id" in _columns(scratch_db_url, "run_groups")
+
+    monkeypatch.setattr(db, "DATABASE_URL", scratch_db_url)
+    monkeypatch.setattr(db, "DB_SCHEMA", "public")
+    with psycopg.connect(scratch_db_url) as conn:
+        a1 = conn.execute(
+            "INSERT INTO agents (name, kind, created_at) VALUES ('a', 'custom', 'x') RETURNING id"
+        ).fetchone()[0]
+        a2 = conn.execute(
+            "INSERT INTO agents (name, kind, created_at) VALUES ('b', 'custom', 'x') RETURNING id"
+        ).fetchone()[0]
+
+    gid, runs, created = db.insert_run_batch("temporal:run-1", [(a1, None), (a2, None)])
+    assert created and len(runs) == 2
+    again = db.insert_run_batch("temporal:run-1", [(a1, None), (a2, None)])
+    assert again == (gid, runs, False)
+    other = db.insert_run_batch("temporal:run-2", [(a1, None)])
+    assert other[0] != gid and other[2] is True
+    with psycopg.connect(scratch_db_url) as conn:
+        assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 3
+        assert conn.execute("SELECT count(*) FROM run_groups").fetchone()[0] == 2
+
+    command.downgrade(alembic_config(scratch_db_url), "0005")
+    assert "request_id" not in _columns(scratch_db_url, "run_groups")

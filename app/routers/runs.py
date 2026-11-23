@@ -5,28 +5,19 @@ request, write the run rows so the client immediately has ids to poll, and submi
 RunGroupWorkflow. They never wait for a run — progress is read back from PostgreSQL by
 GET /runs/group/{id}, which is why none of this is visible to the frontend.
 """
-import json
-
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.config import AGENT_CONCURRENCY, TEMPORAL_TASK_QUEUE, WORK_CONCURRENCY
+from app.config import TEMPORAL_TASK_QUEUE
 from app.core.activities import prepare_scenarios
-from app.core.mock_agent import is_mock
-from app.core.scenarios import normalize_scenarios
+from app.core.launch import LaunchError, Target, create_batch, normalize_reviewed, save_reviewed
+from app.core.report import report_payload
 from app.temporal.client import get_client
 from app.temporal.workflows import AgentTestInput, RunGroupInput, RunGroupWorkflow
 from app.db import (
-    build_conversation_payload,
-    default_customer_agent,
     get_agent,
-    get_conversations_for_run,
-    get_customer_agent,
     get_run,
     get_runs_for_group,
-    insert_run,
-    insert_run_group,
-    replace_test_cases,
     run_counts,
     run_group_exists,
     update_run,
@@ -87,32 +78,8 @@ def _group_workflow_id(group_id: int) -> str:
     return f"agentshield-run-group-{group_id}"
 
 
-def _normalize_reviewed(scenarios: list[dict]) -> tuple[list[dict], list[str]]:
-    """Sanitize a reviewed suite, keeping each case's `source` aligned with its copy."""
-    reviewed: list[dict] = []
-    sources: list[str] = []
-    for raw in scenarios:
-        norm = normalize_scenarios([raw])
-        if norm:
-            reviewed.append(norm[0])
-            sources.append(str(raw.get("source") or "ai"))
-    return reviewed, sources
-
-
-def _save_reviewed(agent_id: int, customer_agent_id: int | None,
-                   reviewed: list[dict], sources: list[str]) -> int:
-    """Store the suite against its customer-agent combination; returns that combination id."""
-    if customer_agent_id is not None:
-        if get_customer_agent(customer_agent_id) is None:
-            raise HTTPException(
-                status_code=404, detail=f"customer-agent {customer_agent_id} not found"
-            )
-        combo_id = customer_agent_id
-    else:
-        # Agent connected ad-hoc, with no customer chosen.
-        combo_id = default_customer_agent(agent_id)
-    replace_test_cases(combo_id, reviewed, sources)
-    return combo_id
+def _http(e: LaunchError) -> HTTPException:
+    return HTTPException(status_code=e.status_code, detail=e.detail)
 
 
 @router.post("/test-cases")
@@ -120,10 +87,13 @@ def save_test_cases(body: CreateRun) -> dict:
     """Save the reviewed suite without running it. Same storage path as POST /runs."""
     if get_agent(body.agent_id) is None:
         raise HTTPException(status_code=404, detail=f"agent {body.agent_id} not found")
-    reviewed, sources = _normalize_reviewed(body.scenarios)
+    reviewed, sources = normalize_reviewed(body.scenarios)
     if not reviewed:
         raise HTTPException(status_code=400, detail="the submitted test suite is empty or invalid")
-    combo_id = _save_reviewed(body.agent_id, body.customer_agent_id, reviewed, sources)
+    try:
+        combo_id = save_reviewed(body.agent_id, body.customer_agent_id, reviewed, sources)
+    except LaunchError as e:
+        raise _http(e) from e
     return {"customer_agent_id": combo_id, "saved": len(reviewed)}
 
 
@@ -166,70 +136,34 @@ async def _launch_group(
 ) -> dict:
     """Validate + persist every target, insert one run each, then submit the workflow.
 
-    All validation happens before any run row is inserted, so a bad target rejects the
-    whole request instead of leaving half a batch running.
+    The checking and the database writes live in app.core.launch.create_batch, shared
+    with AgentShieldTestWorkflow, so both entry points prepare a batch identically. All
+    validation happens before any run row is inserted, so a bad target rejects the whole
+    request instead of leaving half a batch running.
 
     Submission is fire-and-forget by design: `start_workflow` returns as soon as Temporal
     has durably recorded the workflow, so the HTTP response is not held for the length of
     a run. From that moment Temporal owns execution — the run survives this process being
-    restarted, which the old asyncio background task did not.
+    restarted, which the old asyncio background task did not. The caller's API token goes
+    along with it (app.temporal.auth), and the worker checks it again before running.
     """
-    if not targets:
-        raise HTTPException(status_code=400, detail="no agents were selected")
+    try:
+        batch = create_batch(
+            [Target(t.agent_id, t.customer_agent_id, t.scenarios) for t in targets],
+            tests, guidance, knowledge,
+        )
+    except LaunchError as e:
+        raise _http(e) from e
 
-    prepared: list[tuple[RunTarget, list[dict], list[str]]] = []
-    for t in targets:
-        if get_agent(t.agent_id) is None:
-            raise HTTPException(status_code=404, detail=f"agent {t.agent_id} not found")
-        reviewed, sources = _normalize_reviewed(t.scenarios)
-        if t.scenarios and not reviewed:
-            raise HTTPException(
-                status_code=400,
-                detail=f"the submitted test suite for agent {t.agent_id} is empty or invalid",
-            )
-        prepared.append((t, reviewed, sources))
-
-    # Each run's fair slice of the worker's activity pool. Divided by how many children
-    # will actually be in flight — that is capped by AGENT_CONCURRENCY, so five selected
-    # agents still only split the pool three ways. Without this the pool is claimed
-    # first-come-first-served and whichever child schedules first takes every slot, which
-    # makes "parallel" agents run one after another.
-    concurrent_children = max(1, min(len(prepared), AGENT_CONCURRENCY))
-    work_share = max(1, WORK_CONCURRENCY // concurrent_children)
-
-    group_id = insert_run_group()
-    launched: list[dict] = []
-    workflow_targets: list[AgentTestInput] = []
-    for t, reviewed, sources in prepared:
-        # Persist exactly what is about to run, against its customer-agent combination.
-        if reviewed:
-            _save_reviewed(t.agent_id, t.customer_agent_id, reviewed, sources)
-        run_id = insert_run(t.agent_id, group_id, t.customer_agent_id)
-        launched.append({
-            "run_id": run_id,
-            "agent_id": t.agent_id,
-            "customer_agent_id": t.customer_agent_id,
-        })
-        workflow_targets.append(AgentTestInput(
-            run_id=run_id,
-            agent_id=t.agent_id,
-            selected_types=tests,
-            guidance=guidance,
-            knowledge=knowledge,
-            scenarios=reviewed or None,
-            work_share=work_share,
-        ))
-
+    group_id = batch["group_id"]
     try:
         client = await get_client()
         await client.start_workflow(
             RunGroupWorkflow.run,
             RunGroupInput(
                 group_id=group_id,
-                targets=workflow_targets,
-                # The configured limit is passed in rather than read inside the workflow:
-                # a workflow must replay identically, and an env var can change under it.
-                agent_concurrency=AGENT_CONCURRENCY,
+                targets=[AgentTestInput(**inp) for inp in batch["agent_inputs"]],
+                agent_concurrency=batch["agent_concurrency"],
             ),
             id=_group_workflow_id(group_id),
             task_queue=TEMPORAL_TASK_QUEUE,
@@ -237,7 +171,7 @@ async def _launch_group(
     except Exception as e:
         # The rows exist but nothing will ever execute them, so mark them errored rather
         # than leaving the client polling a batch that is permanently stuck in "running".
-        for entry in launched:
+        for entry in batch["runs"]:
             update_run(entry["run_id"], status="error", finished=True)
         raise HTTPException(
             status_code=503,
@@ -247,7 +181,7 @@ async def _launch_group(
             ),
         ) from e
 
-    return {"group_id": group_id, "runs": launched}
+    return {"group_id": group_id, "runs": batch["runs"]}
 
 
 @router.post("/group")
@@ -311,7 +245,7 @@ def get_group_report(group_id: int) -> dict:
     reports = []
     for r in get_runs_for_group(group_id):
         r = dict(r)
-        payload = _report_payload(r)
+        payload = report_payload(r)
         payload["agent_id"] = r["agent_id"]
         payload["agent_name"] = r.get("agent_name")
         payload["customer_name"] = r.get("customer_name")
@@ -342,41 +276,10 @@ def get_run_status(run_id: int) -> dict:
     }
 
 
-def _report_payload(run: dict) -> dict:
-    """Full nested report for one run: run + score + breakdown + conversations."""
-    breakdown = None
-    if run.get("breakdown_json"):
-        try:
-            breakdown = json.loads(run["breakdown_json"])
-        except (json.JSONDecodeError, TypeError):
-            breakdown = None
-
-    conversations = [
-        build_conversation_payload(c["id"]) for c in get_conversations_for_run(run["id"])
-    ]
-
-    return {
-        "run": {
-            "id": run["id"],
-            "agent_id": run["agent_id"],
-            "status": run["status"],
-            "started_at": run["started_at"],
-            "finished_at": run["finished_at"],
-        },
-        "reliability_score": run["reliability_score"],
-        "breakdown": breakdown,
-        "conversations": [c for c in conversations if c],
-        # Dry run: an LLM played the agent, so these results are a prediction.
-        "simulated": is_mock(get_agent(run["agent_id"])),
-        # Recorded real calls imported from a call source, personal details hidden.
-        "imported": run.get("source") == "imported",
-    }
-
-
 @router.get("/{run_id}/report")
 def get_report(run_id: int) -> dict:
     """One agent's report. The group endpoint returns the same shape, once per agent."""
     run = get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"run {run_id} not found")
-    return _report_payload(dict(run))
+    return report_payload(dict(run))
