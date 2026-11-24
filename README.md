@@ -295,7 +295,8 @@ Alembic's connection layer — the app still uses raw SQL through `psycopg` (`ap
 ## Calling AgentShield through Temporal (e.g. Maya's self-healing loop)
 Besides the HTTP API, another service can start a test directly through Temporal and get the
 result back when it finishes, with no polling.
-- **Workflow:** `AgentShieldTestWorkflow` on task queue `agentshield` (`TEMPORAL_TASK_QUEUE`).
+- **Workflow:** `agentshield` (the `AgentShieldTestWorkflow` class) on task queue `agentshield`
+  (`TEMPORAL_TASK_QUEUE`).
   Input: `{"agent_id", "customer_agent_id"?, "tests"?, "guidance"?, "knowledge"?,
   "scenarios"?}`. Result: `run_id`, `group_id`, `status`, `reliability_score`, `total`,
   `passed`, `failed`, `failures` (each with `scenario`, `cause`, `suggested_fix`,
@@ -336,7 +337,7 @@ result back when it finishes, with no polling.
   client = await temporalio.client.Client.connect(
       "localhost:7233", interceptors=[AgentShieldAuth(token)])
   result = await client.execute_workflow(
-      "AgentShieldTestWorkflow", {"agent_id": 7, "tests": ["support"]},
+      "agentshield", {"agent_id": 7, "tests": ["support"]},
       id=f"maya-test-{uuid.uuid4()}", task_queue="agentshield")
   ```
   If the caller is itself a Temporal workflow, start AgentShield from one of its activities

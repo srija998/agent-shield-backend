@@ -422,6 +422,12 @@ async def test_e2e_child_of_an_outside_workflow_is_refused(env):
     assert _cause_type(e.value) == "Unauthorized"
 
 
+def test_entry_workflow_is_registered_as_agentshield():
+    """Outside callers start it by this name; the token check protects it by this name."""
+    assert AgentShieldTestWorkflow.__temporal_workflow_definition.name == "agentshield"
+    assert "agentshield" in tauth.PROTECTED_WORKFLOWS
+
+
 @needs_temporal
 async def test_e2e_progress_query(env):
     client = _client(env, TOKEN)

@@ -1,6 +1,7 @@
 """Temporal workflows — the durable form of the orchestration in app.core.orchestrator.
 
-    AgentShieldTestWorkflow  the public entry point for callers that use Temporal
+    AgentShieldTestWorkflow  the public entry point for callers that use Temporal,
+                         registered under the name "agentshield"
                          directly (e.g. Maya's self-healing loop): sets up a run, tests
                          one agent through RunGroupWorkflow, returns the result.
     RunGroupWorkflow     parent: one "Run Selected Agents" click. Starts one child per
@@ -440,7 +441,9 @@ class AgentShieldRequest:
     scenarios: list[dict] | None = None
 
 
-@workflow.defn
+# Registered as "agentshield": the name outside callers (Maya's loop) start it by.
+# Changing it breaks those callers, so treat it like an API name.
+@workflow.defn(name="agentshield")
 class AgentShieldTestWorkflow:
     """Test one agent and return the score, the failures and their suggested fixes.
 

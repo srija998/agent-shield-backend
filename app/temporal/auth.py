@@ -55,7 +55,8 @@ PATCH_ID = "agentshield-caller-auth-v1"
 # Workflows that do real work and therefore need a valid token when started directly.
 # The health/probe workflows in app.temporal.health are left out: they touch nothing.
 PROTECTED_WORKFLOWS = frozenset({
-    "AgentShieldTestWorkflow", "RunGroupWorkflow", "AgentTestWorkflow", "CallAnalysisWorkflow",
+    # Registered workflow names (what Temporal reports as the workflow type).
+    "agentshield", "RunGroupWorkflow", "AgentTestWorkflow", "CallAnalysisWorkflow",
 })
 
 # The caller's bearer token for the current HTTP request, set by CallerTokenMiddleware so
