@@ -189,20 +189,22 @@ def insert_agent(
     protocol_config: str | None = None,
     system_prompt: str | None = None,
     environment: str = MIRROR_ENVIRONMENT,
+    tenant_id: int | None = None,
 ) -> int:
-    """A new agent, set up in `environment` with the given connection."""
+    """A new agent of `tenant_id` (None = DEFAULT_TENANT_ID), set up in `environment`
+    with the given connection."""
     conn = get_conn()
     cur = conn.execute(
         """INSERT INTO agents
            (name, kind, endpoint_url, auth_header, request_template,
             response_path, description, created_at, modality, voice_protocol,
             http_method, query_param_map, reports_flow_signals, protocol_config,
-            system_prompt)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            system_prompt, tenant_id)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
         (name, kind, endpoint_url, auth_header, request_template,
          response_path, description, now_iso(), modality, voice_protocol,
          http_method, query_param_map, reports_flow_signals, protocol_config,
-         system_prompt),
+         system_prompt, tenant_id or DEFAULT_TENANT_ID),
     )
     agent_id = cur.fetchone()["id"]
     _upsert_env_row(conn, agent_id, environment, {
@@ -1387,3 +1389,117 @@ def copy_agent_environment(
         raise
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Tenants and API tokens (migration 0008). A token is an admin (every tenant, every
+# environment) or belongs to one tenant with the environments it may test in. Only the
+# token's SHA-256 fingerprint is stored (app.auth.hash_token).
+# ---------------------------------------------------------------------------
+# The "default" tenant (migration 0008 creates it first, and agents.tenant_id defaults to
+# it): every agent that existed before tenants, and any agent added without one.
+DEFAULT_TENANT_ID = 1
+
+def list_tenants() -> list[dict]:
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM tenants ORDER BY id").fetchall()
+    conn.close()
+    return rows
+
+
+def get_tenant(tenant_id: int) -> dict | None:
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+    conn.close()
+    return row
+
+
+def save_tenant(name: str, tenant_id: int | None = None) -> dict:
+    """Create a tenant, or rename tenant `tenant_id`. Raises psycopg.errors.UniqueViolation
+    for a name already taken."""
+    conn = get_conn()
+    if tenant_id is None:
+        row = conn.execute(
+            "INSERT INTO tenants (name, created_at) VALUES (%s, %s) RETURNING *",
+            (name, now_iso()),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "UPDATE tenants SET name = %s WHERE id = %s RETURNING *", (name, tenant_id)
+        ).fetchone()
+    conn.commit()
+    conn.close()
+    return row
+
+
+_TOKEN_SELECT = """SELECT t.*, tn.name AS tenant_name
+                   FROM api_tokens t LEFT JOIN tenants tn ON tn.id = t.tenant_id"""
+
+
+def insert_api_token(
+    name: str, token_hash: str, tenant_id: int | None, is_admin: bool,
+    environments: list[str], expires_at: str | None,
+) -> dict:
+    conn = get_conn()
+    token_id = conn.execute(
+        """INSERT INTO api_tokens
+               (name, token_hash, tenant_id, is_admin, environments, expires_at, created_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+        (name, token_hash, None if is_admin else tenant_id, is_admin, environments,
+         expires_at, now_iso()),
+    ).fetchone()["id"]
+    row = conn.execute(f"{_TOKEN_SELECT} WHERE t.id = %s", (token_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    return row
+
+
+def get_api_token(token_id: int) -> dict | None:
+    conn = get_conn()
+    row = conn.execute(f"{_TOKEN_SELECT} WHERE t.id = %s", (token_id,)).fetchone()
+    conn.close()
+    return row
+
+
+def get_api_token_by_hash(token_hash: str) -> dict | None:
+    conn = get_conn()
+    row = conn.execute(f"{_TOKEN_SELECT} WHERE t.token_hash = %s", (token_hash,)).fetchone()
+    conn.close()
+    return row
+
+
+def list_api_tokens() -> list[dict]:
+    """Every token, newest first (the admin screen's list)."""
+    conn = get_conn()
+    rows = conn.execute(f"{_TOKEN_SELECT} ORDER BY t.id DESC").fetchall()
+    conn.close()
+    return rows
+
+
+_TOKEN_EDITABLE = ("name", "tenant_id", "is_admin", "environments", "expires_at", "revoked_at")
+
+
+def update_api_token(token_id: int, fields: dict) -> dict | None:
+    """Change the given fields (name, tenant_id, is_admin, environments, expires_at,
+    revoked_at). An admin token has no tenant. Returns the token, or None if unknown."""
+    fields = {k: v for k, v in fields.items() if k in _TOKEN_EDITABLE}
+    if fields.get("is_admin"):
+        fields["tenant_id"] = None
+    conn = get_conn()
+    if fields:
+        conn.execute(
+            f"UPDATE api_tokens SET {', '.join(f'{k} = %s' for k in fields)} WHERE id = %s",
+            (*fields.values(), token_id),
+        )
+    row = conn.execute(f"{_TOKEN_SELECT} WHERE t.id = %s", (token_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    return row
+
+
+def touch_api_token(token_id: int) -> None:
+    """Record that the token was just used."""
+    conn = get_conn()
+    conn.execute("UPDATE api_tokens SET last_used_at = %s WHERE id = %s", (now_iso(), token_id))
+    conn.commit()
+    conn.close()

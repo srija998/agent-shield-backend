@@ -88,12 +88,17 @@ system-fault tests there.
   `run_all.sh`.
 - `sample_bot/` :8001 — old deterministic bot, **not used**.
 
-## Data model — 14 PostgreSQL tables (`app/db.py`)
+## Data model — 16 PostgreSQL tables (`app/db.py`)
 agents · customers · customer_agents (the testing context a library hangs off) ·
 test_cases (persistent reviewable library) · run_groups · runs · scenarios (frozen per-run
 copy) · conversations · messages (one per turn, with trace) · agent_flows (uploaded flow
 versions) · flow_scenarios (saved planned paths + scripts) · call_sources · imported_calls ·
-agent_environments (per-environment agent settings: URL, auth, protocol, knowledge).
+agent_environments (per-environment agent settings: URL, auth, protocol, knowledge) ·
+tenants · api_tokens (app-managed tokens: SHA-256 fingerprint, tenant or admin, allowed
+environments, expiry, revoked).
+
+**Tenants** (migration 0008): every agent has a `tenant_id` (default 1 = "default", which
+holds everything from before tenants); all other data belongs to a tenant through its agent.
 
 **Environments** (migration 0007): an agent under test can have dev / qa / uat deployments.
 One AgentShield database; `customer_agents` (so test cases), `call_sources`,

@@ -21,7 +21,7 @@ from app.db_migrations import (
 EXPECTED_TABLES = {
     "agents", "runs", "scenarios", "conversations", "messages", "customers",
     "customer_agents", "test_cases", "run_groups", "agent_flows", "flow_scenarios",
-    "call_sources", "imported_calls", "agent_environments",
+    "call_sources", "imported_calls", "agent_environments", "tenants", "api_tokens",
 }
 
 
@@ -357,3 +357,42 @@ def test_environments_migration_labels_existing_data_dev_and_downgrades(scratch_
         with pytest.raises(psycopg.errors.UniqueViolation):
             conn.execute("INSERT INTO customer_agents (customer_id, agent_id, created_at) VALUES (1, 1, 't')")
 
+
+
+def test_tenant_access_migration_and_token_helpers(scratch_db_url, monkeypatch):
+    """0008: existing agents go to the "default" tenant; tokens are stored by fingerprint,
+    a non-admin token needs a tenant, an admin has none; downgrade refuses while agents
+    belong to more than one tenant."""
+    from alembic import command
+
+    from app import db
+
+    cfg = alembic_config(scratch_db_url)
+    command.upgrade(cfg, "0007")
+    with psycopg.connect(scratch_db_url) as conn:
+        conn.execute("INSERT INTO agents (name, kind, created_at) VALUES ('old', 'custom', 't')")
+    command.upgrade(cfg, "0008")
+
+    monkeypatch.setattr(db, "DATABASE_URL", scratch_db_url)
+    monkeypatch.setattr(db, "DB_SCHEMA", "public")
+    [default] = db.list_tenants()
+    assert default["name"] == "default" and db.get_agent(1)["tenant_id"] == default["id"]
+    assert db.get_agent(db.insert_agent("new", "custom", "", "reply", "{}"))["tenant_id"] == default["id"]
+
+    acme = db.save_tenant("client_a")
+    tok = db.insert_api_token("Asha", "a" * 64, acme["id"], False, ["dev", "qa"], None)
+    assert (tok["tenant_name"], tok["environments"], tok["is_admin"]) == ("client_a", ["dev", "qa"], False)
+    assert db.get_api_token_by_hash("a" * 64)["id"] == tok["id"]
+    assert db.update_api_token(tok["id"], {"is_admin": True})["tenant_id"] is None
+    with pytest.raises(psycopg.errors.CheckViolation):
+        db.insert_api_token("nobody", "b" * 64, None, False, ["dev"], None)
+
+    db.insert_agent("theirs", "custom", "", "reply", "{}", tenant_id=acme["id"])
+    with pytest.raises(Exception, match="more than one tenant"):
+        command.downgrade(cfg, "0007")
+    with psycopg.connect(scratch_db_url) as conn:
+        conn.execute("DELETE FROM agent_environments WHERE agent_id IN (SELECT id FROM agents WHERE tenant_id = %s)", (acme["id"],))
+        conn.execute("DELETE FROM agents WHERE tenant_id = %s", (acme["id"],))
+    command.downgrade(cfg, "0007")
+    assert {"tenants", "api_tokens"}.isdisjoint(_tables(scratch_db_url))
+    assert "tenant_id" not in _columns(scratch_db_url, "agents")
