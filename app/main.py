@@ -79,7 +79,7 @@ async def ready() -> JSONResponse:
 
 from app import auth  # noqa: E402
 from app import access, environment  # noqa: E402
-from app.routers import agents, conversations, flows, imports, inventory, runs, twilio  # noqa: E402
+from app.routers import admin, agents, conversations, flows, imports, inventory, runs, twilio  # noqa: E402
 
 # Every app route needs an API token (app/auth.py). /health, /ready and /twilio/* stay
 # open: probes and Twilio's own callbacks can't send our token.
@@ -95,3 +95,4 @@ app.include_router(inventory.router, dependencies=_auth)
 app.include_router(twilio.router)
 app.include_router(flows.router, dependencies=_auth)
 app.include_router(imports.router, dependencies=_auth)
+app.include_router(admin.router, dependencies=[*_auth, Depends(admin.require_admin)])

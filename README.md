@@ -371,7 +371,10 @@ reached with another environment's settings. `ENVIRONMENTS` / `DEFAULT_ENVIRONME
 the list. Reports and results carry `environment`.
 
 ## API at a glance
-- `GET /environments` — the configured environments and the default.
+- `GET /environments` — the environments the caller's token may use, and the default.
+- `/admin` (admin tokens only) — `GET/POST /tenants`, `PATCH /tenants/{id}` (rename);
+  `GET/POST /tokens` (create: for one tenant + its environments, or an admin; the token is
+  returned once), `PATCH /tokens/{id}`, `POST /tokens/{id}/revoke`.
 - `/agents` — list, get, register/update (`POST`), `/{id}/probe` (real connection check),
   `/{id}/discover`, `/{id}/knowledge`; `GET /{id}/environments`,
   `PUT /{id}/environments/{env}` (set the agent up in an environment),

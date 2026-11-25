@@ -98,3 +98,31 @@ async def test_temporal_batch_follows_the_same_rules(world):
     ):
         with pytest.raises(ApplicationError, match=message):
             await run(create_test_batch, {**request, "caller": asha.to_dict()})
+
+
+def test_admin_manages_tenants_and_tokens(world, client):
+    admin = _bearer(ADMIN)
+    assert client.get("/admin/tokens", headers=_bearer(world["asha"])).status_code == 403
+
+    tenant = client.post("/admin/tenants", headers=admin, json={"name": " client_c "}).json()
+    assert tenant["name"] == "client_c"
+    assert client.post("/admin/tenants", headers=admin, json={"name": "client_c"}).status_code == 409
+    assert client.post("/admin/tokens", headers=admin, json={
+        "name": "x", "tenant_id": tenant["id"], "environments": ["prod"]}).status_code == 422
+
+    made = client.post("/admin/tokens", headers=admin, json={
+        "name": "Ravi", "tenant_id": tenant["id"], "environments": ["qa", "dev"],
+        "expires_at": "2999-12-31"}).json()
+    token, token_id = made["token"], made["id"]
+    assert token.startswith("ash_") and made["environments"] == ["dev", "qa"]
+    me = client.get("/auth/me", headers=_bearer(token)).json()
+    assert (me["tenant_name"], me["environments"]) == ("client_c", ["dev", "qa"])
+    listed = client.get("/admin/tokens", headers=admin).text
+    assert token not in listed and auth.hash_token(token) not in listed
+
+    client.patch(f"/admin/tokens/{token_id}", headers=admin, json={"environments": ["uat"]})
+    assert client.get("/auth/me", headers=_bearer(token)).json()["environments"] == ["uat"]
+    client.patch(f"/admin/tokens/{token_id}", headers=admin, json={"is_admin": True})
+    assert client.get("/admin/tokens", headers=_bearer(token)).status_code == 200  # now an admin
+    client.post(f"/admin/tokens/{token_id}/revoke", headers=admin)
+    assert client.get("/auth/me", headers=_bearer(token)).status_code == 401
