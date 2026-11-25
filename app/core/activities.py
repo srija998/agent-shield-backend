@@ -143,8 +143,15 @@ def create_test_batch(request: dict) -> dict:
     The reviewed suite is NOT saved into the agent's test-case library: saving replaces
     that whole library, which a caller running tests should not do as a side effect.
     """
+    from app.auth import Caller
     from app.core.launch import LaunchError, Target, create_batch
 
+    environment = request.get("environment") or "dev"
+    caller = Caller.from_dict(request.get("caller"))
+    if caller is not None and not caller.allows(environment):
+        raise ApplicationError(
+            f"this token is not allowed in {environment}", type="Forbidden", non_retryable=True,
+        )
     target = Target(
         agent_id=request["agent_id"],
         customer_agent_id=request.get("customer_agent_id"),
@@ -158,7 +165,8 @@ def create_test_batch(request: dict) -> dict:
             request.get("knowledge") or "",
             request_id=f"temporal:{activity.info().workflow_run_id}",
             save_suites=False,
-            environment=request.get("environment") or "dev",
+            environment=environment,
+            tenant_id=None if caller is None or caller.is_admin else caller.tenant_id,
         )
     except LaunchError as e:
         raise ApplicationError(e.detail, type="BadRequest", non_retryable=True) from None

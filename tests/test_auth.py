@@ -49,7 +49,7 @@ def client(monkeypatch):
 def test_valid_token_is_accepted(client):
     r = client.get("/auth/me", headers={"Authorization": f"Bearer {TOKEN}"})
     assert r.status_code == 200
-    assert r.json() == {"name": "alice", "auth_enabled": True}
+    assert r.json().items() >= {"name": "alice", "auth_enabled": True}.items()
     assert client.get("/private", headers={"Authorization": f"bearer {TOKEN}"}).status_code == 200
 
 
@@ -81,7 +81,7 @@ def test_auth_off_when_nothing_configured(monkeypatch):
     monkeypatch.setattr(auth, "_CONFIGURED", False)
     monkeypatch.setattr(auth, "_TOKENS", {})
     r = _app().get("/auth/me")
-    assert r.json() == {"name": "anonymous", "auth_enabled": False}
+    assert r.json().items() >= {"name": "anonymous", "auth_enabled": False}.items()
 
 
 def test_fails_closed_when_configured_but_nothing_usable(monkeypatch):

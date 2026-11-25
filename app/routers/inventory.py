@@ -17,6 +17,7 @@ from app.db import (
     list_agent_environments,
     list_customer_agents,
 )
+from app.access import current_tenant, owned
 from app.environment import current_environment
 
 router = APIRouter(prefix="/inventory", tags=["inventory"])
@@ -32,13 +33,16 @@ def _configured(agent_id: int | None, env: str, cache: dict[int, bool]) -> bool:
 
 
 @router.get("")
-def get_inventory(env: str = Depends(current_environment)) -> dict:
+def get_inventory(
+    env: str = Depends(current_environment), tenant: int | None = Depends(current_tenant),
+) -> dict:
     """Customers with their onboarded agents (internal key, display name, and DB ids), in
     this environment: `customer_agent_id` is this environment's testing context (None when
     the agent has none here yet) and `environment_configured` says whether the agent can be
     reached here at all."""
     # (customer name, agent name) -> the customer_agents row in this environment.
-    combos = {(c["customer_name"], c["agent_name"]): c for c in list_customer_agents(env)}
+    combos = {(c["customer_name"], c["agent_name"]): c
+              for c in list_customer_agents(env) if owned(c, tenant)}
     configured: dict[int, bool] = {}
     customers = []
     seeded: set[tuple[str, str]] = set()
@@ -50,6 +54,12 @@ def get_inventory(env: str = Depends(current_environment)) -> dict:
             seeded.add((c["name"], name))
             # No context in this environment yet: still name the agent if it exists.
             agent_row = None if combo else get_agent_by_name(name)
+            # Another tenant's sample agent, or one not registered yet outside the default
+            # tenant: not this tenant's to see.
+            if not combo and tenant is not None and (
+                not agent_row or not owned(agent_row, tenant)
+            ):
+                continue
             agent_id = combo["agent_id"] if combo else (agent_row["id"] if agent_row else None)
             agents.append({
                 "key": key,

@@ -15,14 +15,22 @@ the API never logs a token.
 Neither var set → auth is OFF (local dev) and a warning is logged at startup. Set but
 with no usable entry → auth stays ON and every request is refused (fail closed), so a
 config mistake never opens the API to everyone.
+
+Tenant access (migration 0008): the tokens above are ADMINS (every tenant, every
+environment, can manage tokens). Admins create the other tokens in the app; those live in
+the api_tokens table (fingerprint only), each tied to one tenant and the environments it
+may test in, with an optional expiry, and can be revoked. Auth is ON whenever API_TOKENS /
+API_TOKEN_HASHES are set; with auth OFF every caller is treated as an admin.
 """
 import hashlib
 import hmac
 import logging
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app.config import API_TOKEN_HASHES, API_TOKENS
+from app.config import API_TOKEN_HASHES, API_TOKENS, ENVIRONMENTS
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +84,82 @@ def auth_enabled() -> bool:
     return _CONFIGURED or bool(_TOKENS)
 
 
+@dataclass(frozen=True)
+class Caller:
+    """Who is calling: an admin (every tenant, every environment), or a tenant's token
+    limited to its `environments`."""
+    name: str
+    is_admin: bool = True
+    tenant_id: int | None = None
+    tenant_name: str | None = None
+    environments: tuple[str, ...] = field(default_factory=tuple)
+    token_id: int | None = None
+
+    def allows(self, environment: str) -> bool:
+        return self.is_admin or environment in self.environments
+
+    def allowed_environments(self) -> list[str]:
+        return list(ENVIRONMENTS) if self.is_admin else [e for e in ENVIRONMENTS if e in self.environments]
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "Caller | None":
+        if not isinstance(d, dict) or not d:  # workflows from before tenants recorded a name
+            return None
+        return cls(**{**d, "environments": tuple(d.get("environments") or ())})
+
+
+ANONYMOUS = Caller("anonymous")
+# A token's last_used_at is refreshed at most this often, not on every request.
+_TOUCH_EVERY = timedelta(minutes=5)
+
+
+def _expired(expires_at: str | None, now: datetime) -> bool:
+    return bool(expires_at) and datetime.fromisoformat(expires_at) <= now
+
+
+def _db_caller(row: dict | None) -> Caller | None:
+    """The Caller for an api_tokens row, or None if it is revoked or expired."""
+    now = datetime.now(timezone.utc)
+    if row is None or row["revoked_at"] or _expired(row["expires_at"], now):
+        return None
+    last = row["last_used_at"]
+    if not last or now - datetime.fromisoformat(last) > _TOUCH_EVERY:
+        from app.db import touch_api_token
+
+        try:
+            touch_api_token(row["id"])
+        except Exception:
+            log.warning("could not record last use of token %s", row["id"], exc_info=True)
+    return Caller(
+        name=row["name"], is_admin=row["is_admin"], tenant_id=row["tenant_id"],
+        tenant_name=row.get("tenant_name"), environments=tuple(row["environments"] or ()),
+        token_id=row["id"],
+    )
+
+
+def _db_token(digest: str) -> dict | None:
+    """The api_tokens row with this fingerprint. A database error refuses the token (fail
+    closed) instead of failing the request."""
+    from app.db import get_api_token_by_hash
+
+    try:
+        return get_api_token_by_hash(digest)
+    except Exception:
+        log.error("could not look up an API token in the database", exc_info=True)
+        return None
+
+
+def caller_from_token(token: str) -> Caller | None:
+    """Who this token is: a configured (admin) token, or a valid one from api_tokens."""
+    name = token_name(token)
+    if name is not None:
+        return Caller(name)
+    return _db_caller(_db_token(hash_token(token)))
+
+
 def token_name(token: str) -> str | None:
     """The token's name if it is valid, else None. Compared in constant time."""
     digest = hash_token(token)
@@ -99,6 +183,26 @@ def sign_with_token(token: str, message: str) -> str:
     ).hexdigest()
 
 
+def caller_from_signature(message: str, signature: str) -> Caller | None:
+    """The Caller whose token produced `signature` for `message` (see sign_with_token):
+    a configured admin token, or a valid token from api_tokens. None otherwise."""
+    name = token_name_from_signature(message, signature)
+    if name is not None:
+        return Caller(name)
+    from app.db import list_api_token_hashes
+
+    try:
+        hashes = list_api_token_hashes()
+    except Exception:
+        log.error("could not read API tokens from the database", exc_info=True)
+        return None
+    for digest in hashes:
+        expected = hmac.new(digest.encode("ascii"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected, signature):
+            return _db_caller(_db_token(digest))
+    return None
+
+
 def token_name_from_signature(message: str, signature: str) -> str | None:
     """The name of the configured token that produced `signature` for `message`, else None.
 
@@ -114,32 +218,46 @@ def token_name_from_signature(message: str, signature: str) -> str | None:
     return found
 
 
-def require_token(request: Request) -> str:
-    """FastAPI dependency: the caller's token name, or 401. Allows everything when auth
-    is off."""
-    if not auth_enabled():
-        return "anonymous"
-    if request.method == "OPTIONS":  # CORS preflight never carries the header
-        return "preflight"
+def require_token(request: Request) -> Caller:
+    """FastAPI dependency: who is calling, or 401 (unknown, revoked or expired token).
+    With auth off everyone is an admin."""
+    if not auth_enabled() or request.method == "OPTIONS":  # preflight carries no header
+        return ANONYMOUS
     header = request.headers.get("authorization", "")
     scheme, _, token = header.partition(" ")
-    name = token_name(token.strip()) if scheme.lower() == "bearer" and token.strip() else None
-    if name is None:
+    caller = caller_from_token(token.strip()) if scheme.lower() == "bearer" and token.strip() else None
+    if caller is None:
         raise HTTPException(
             status_code=401,
             detail="Missing or invalid API token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return name
+    request.state.caller = caller
+    return caller
+
+
+def request_caller(request: Request) -> Caller:
+    """FastAPI dependency: the caller require_token found for this request. Every protected
+    router runs require_token first (app.main), so this never checks the token again. A
+    router mounted without it has no caller: no restriction, as before tenants."""
+    return getattr(request.state, "caller", ANONYMOUS)
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.get("/me")
-def me(name: str = Depends(require_token)) -> dict:
-    """Used by the sign-in page to check a token. 200 with the token's name, or 401."""
-    return {"name": name, "auth_enabled": auth_enabled()}
+def me(caller: Caller = Depends(require_token)) -> dict:
+    """Used by the sign-in page to check a token. 200 with who the token is — its name,
+    whether it is an admin, its tenant and the environments it may use — or 401."""
+    return {
+        "name": caller.name,
+        "auth_enabled": auth_enabled(),
+        "is_admin": caller.is_admin,
+        "tenant_id": caller.tenant_id,
+        "tenant_name": caller.tenant_name,
+        "environments": caller.allowed_environments(),
+    }
 
 
 def log_auth_mode() -> None:

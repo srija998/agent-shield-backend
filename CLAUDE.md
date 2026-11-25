@@ -42,6 +42,14 @@ this repo's root (there is no `backend/` folder any more — old comments that s
   `name:hash`, from `scripts/create_api_token.py <name>`). Every router except `/health`,
   `/ready`, `/twilio/*` requires `Authorization: Bearer`. Both empty = auth off (local
   dev); set but nothing usable = fail closed. `GET /auth/me` checks a token.
+  **Tenant access:** those env tokens are **admins** (every tenant + environment). Admins
+  create other tokens in the app (`api_tokens`, fingerprint only), each tied to ONE tenant
+  and its allowed environments, optional expiry, revocable. `require_token` returns a
+  `Caller` (also on `request.state`; read it with `request_caller`). `app/access.py`:
+  `check_path_access` (router dependency in `app/main.py`) refuses URL ids of another
+  tenant (404) or a disallowed environment (403); `current_tenant` (admins may pick one
+  with `X-AgentShield-Tenant`); `owned()` filters lists / body ids. Temporal: the verified
+  caller reaches `create_test_batch`, which applies the same rules.
 - Keep it simple — no user accounts/OAuth, Redis, Celery. Don't over-engineer.
 
 ## Pipeline

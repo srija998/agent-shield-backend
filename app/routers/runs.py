@@ -18,6 +18,7 @@ from app.core.launch import (
     normalize_reviewed,
     save_reviewed,
 )
+from app.access import current_tenant
 from app.environment import current_environment
 from app.core.report import report_payload
 from app.temporal.client import get_client
@@ -89,18 +90,21 @@ def _http(e: LaunchError) -> HTTPException:
     return HTTPException(status_code=e.status_code, detail=e.detail)
 
 
-def _agent(agent_id: int, env: str) -> dict:
-    """The agent as set up in this environment (404 / 409 otherwise)."""
+def _agent(agent_id: int, env: str, tenant: int | None) -> dict:
+    """The caller's tenant's agent as set up in this environment (404 / 409 otherwise)."""
     try:
-        return agent_in(agent_id, env)
+        return agent_in(agent_id, env, tenant)
     except LaunchError as e:
         raise _http(e) from e
 
 
 @router.post("/test-cases")
-def save_test_cases(body: CreateRun, env: str = Depends(current_environment)) -> dict:
+def save_test_cases(
+    body: CreateRun, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
+) -> dict:
     """Save the reviewed suite without running it. Same storage path as POST /runs."""
-    _agent(body.agent_id, env)
+    _agent(body.agent_id, env, tenant)
     reviewed, sources = normalize_reviewed(body.scenarios)
     if not reviewed:
         raise HTTPException(status_code=400, detail="the submitted test suite is empty or invalid")
@@ -114,9 +118,10 @@ def save_test_cases(body: CreateRun, env: str = Depends(current_environment)) ->
 @router.post("/scenarios")
 async def generate_run_scenarios(
     body: GenerateScenarios, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
 ) -> dict:
     """Stage 1 — generate the test suite for review. Executes nothing, persists nothing."""
-    agent = _agent(body.agent_id, env)
+    agent = _agent(body.agent_id, env, tenant)
     scenarios = await prepare_scenarios(
         dict(agent), body.tests, body.guidance, body.knowledge, body.existing or None,
     )
@@ -126,13 +131,14 @@ async def generate_run_scenarios(
 @router.post("/scenarios/one")
 async def generate_one_scenario(
     body: GenerateOne, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
 ) -> dict:
     """Generate a SINGLE test case from the user's description, for the Add Test Case dialog.
 
     Reuses the same generation pipeline as the full suite — the description becomes the
     guidance — then returns the one case that best matches the requested category.
     """
-    agent = _agent(body.agent_id, env)
+    agent = _agent(body.agent_id, env, tenant)
 
     scenarios = await prepare_scenarios(dict(agent), [body.test_type], body.description, "")
     if not scenarios:
@@ -147,6 +153,7 @@ async def generate_one_scenario(
 
 async def _launch_group(
     targets: list[RunTarget], tests: list[str], guidance: str, knowledge: str, env: str,
+    tenant: int | None = None,
 ) -> dict:
     """Validate + persist every target, insert one run each, then submit the workflow.
 
@@ -164,7 +171,7 @@ async def _launch_group(
     try:
         batch = create_batch(
             [Target(t.agent_id, t.customer_agent_id, t.scenarios) for t in targets],
-            tests, guidance, knowledge, environment=env,
+            tests, guidance, knowledge, environment=env, tenant_id=tenant,
         )
     except LaunchError as e:
         raise _http(e) from e
@@ -201,20 +208,24 @@ async def _launch_group(
 @router.post("/group")
 async def create_run_group(
     body: CreateRunGroup, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
 ) -> dict:
     """Crash-test every selected agent in parallel — one run each, one group over them."""
-    return await _launch_group(body.targets, body.tests, body.guidance, body.knowledge, env)
+    return await _launch_group(body.targets, body.tests, body.guidance, body.knowledge, env, tenant)
 
 
 @router.post("")
-async def create_run(body: CreateRun, env: str = Depends(current_environment)) -> dict:
+async def create_run(
+    body: CreateRun, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
+) -> dict:
     """Single-agent run. A batch of one, so both paths share the same execution code."""
     target = RunTarget(
         agent_id=body.agent_id,
         customer_agent_id=body.customer_agent_id,
         scenarios=body.scenarios,
     )
-    result = await _launch_group([target], body.tests, body.guidance, body.knowledge, env)
+    result = await _launch_group([target], body.tests, body.guidance, body.knowledge, env, tenant)
     return {"run_id": result["runs"][0]["run_id"], "group_id": result["group_id"],
             "environment": env}
 

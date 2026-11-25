@@ -788,7 +788,7 @@ def list_customer_agents(environment: str | None = None) -> list[dict]:
     rows = conn.execute(
         """SELECT ca.id, ca.customer_id, ca.agent_id, ca.environment,
                   c.name AS customer_name, a.name AS agent_name, a.modality AS agent_modality,
-                  a.kind AS agent_kind
+                  a.kind AS agent_kind, a.tenant_id AS agent_tenant_id
            FROM customer_agents ca
            JOIN customers c ON c.id = ca.customer_id
            JOIN agents a    ON a.id = ca.agent_id
@@ -1179,7 +1179,7 @@ def list_call_sources(environment: str | None = None) -> list[dict]:
     newest first."""
     conn = get_conn()
     rows = conn.execute(
-        """SELECT cs.*, a.name AS agent_name, a.kind AS agent_kind
+        """SELECT cs.*, a.name AS agent_name, a.kind AS agent_kind, a.tenant_id AS agent_tenant_id
            FROM call_sources cs JOIN agents a ON a.id = cs.agent_id
            WHERE %(env)s::text IS NULL OR cs.environment = %(env)s
            ORDER BY cs.updated_at DESC""",
@@ -1497,9 +1497,44 @@ def update_api_token(token_id: int, fields: dict) -> dict | None:
     return row
 
 
+def list_api_token_hashes() -> list[str]:
+    """Fingerprints of every token not revoked (Temporal proofs are checked against them;
+    expiry is checked on the matching token)."""
+    conn = get_conn()
+    rows = conn.execute("SELECT token_hash FROM api_tokens WHERE revoked_at IS NULL").fetchall()
+    conn.close()
+    return [r["token_hash"] for r in rows]
+
+
 def touch_api_token(token_id: int) -> None:
     """Record that the token was just used."""
     conn = get_conn()
     conn.execute("UPDATE api_tokens SET last_used_at = %s WHERE id = %s", (now_iso(), token_id))
     conn.commit()
     conn.close()
+
+
+# What a URL's id belongs to, for app.access: (tenant_id, environment) per matching row.
+# Environment is NULL for an agent (it exists in several environments).
+_ACCESS_SCOPE = {
+    "agent_id": "SELECT tenant_id, NULL AS environment FROM agents WHERE id = %s",
+    "run_id": """SELECT a.tenant_id, r.environment FROM runs r
+                 JOIN agents a ON a.id = r.agent_id WHERE r.id = %s""",
+    "group_id": """SELECT a.tenant_id, r.environment FROM runs r
+                   JOIN agents a ON a.id = r.agent_id WHERE r.group_id = %s""",
+    "flow_id": """SELECT a.tenant_id, f.environment FROM agent_flows f
+                  JOIN agents a ON a.id = f.agent_id WHERE f.id = %s""",
+    "customer_agent_id": """SELECT a.tenant_id, ca.environment FROM customer_agents ca
+                            JOIN agents a ON a.id = ca.agent_id WHERE ca.id = %s""",
+    "conversation_id": """SELECT a.tenant_id, r.environment FROM conversations c
+                          JOIN runs r ON r.id = c.run_id
+                          JOIN agents a ON a.id = r.agent_id WHERE c.id = %s""",
+}
+
+
+def access_scope(param: str, value: int) -> list[dict]:
+    """[{tenant_id, environment}, ...] of whatever `param` = `value` names; [] if nothing."""
+    conn = get_conn()
+    rows = conn.execute(_ACCESS_SCOPE[param], (value,)).fetchall()
+    conn.close()
+    return rows

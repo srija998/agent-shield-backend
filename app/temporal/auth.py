@@ -167,15 +167,22 @@ class Unauthorized(Exception):
 
 def check_proof(proof: dict | None, root_workflow_id: str, root_started_at: float,
                 max_skew_s: float) -> str:
-    """The token name behind a valid proof. Raises Unauthorized otherwise.
+    """The token name behind a valid proof. Raises Unauthorized otherwise."""
+    return proof_caller(proof, root_workflow_id, root_started_at, max_skew_s).name
+
+
+def proof_caller(proof: dict | None, root_workflow_id: str, root_started_at: float,
+                 max_skew_s: float):
+    """Who made a valid proof (app.auth.Caller: an admin, or a tenant's token with its
+    environments). Raises Unauthorized otherwise.
 
     `root_workflow_id` and `root_started_at` come from Temporal itself, never from the
     caller: the chain's root workflow (the workflow itself when nothing started it).
     """
-    from app.auth import auth_enabled, token_name_from_signature
+    from app.auth import ANONYMOUS, auth_enabled, caller_from_signature
 
     if not auth_enabled():
-        return "anonymous"
+        return ANONYMOUS
     if not isinstance(proof, dict) or proof.get("v") != PROOF_VERSION:
         raise Unauthorized("missing AgentShield API token")
     if proof.get("wf") != root_workflow_id:
@@ -186,10 +193,10 @@ def check_proof(proof: dict | None, root_workflow_id: str, root_started_at: floa
         raise Unauthorized("API token proof has no valid time") from None
     if abs(root_started_at - ts) > max_skew_s:
         raise Unauthorized("API token proof is too old or from the future")
-    name = token_name_from_signature(_message(root_workflow_id, ts), str(proof.get("sig", "")))
-    if name is None:
+    caller = caller_from_signature(_message(root_workflow_id, ts), str(proof.get("sig", "")))
+    if caller is None:
         raise Unauthorized("invalid AgentShield API token")
-    return name
+    return caller
 
 
 async def _root_start_time(workflow_id: str, run_id: str) -> float:
@@ -202,26 +209,27 @@ async def _root_start_time(workflow_id: str, run_id: str) -> float:
 
 
 @activity.defn
-async def verify_caller(proof: dict | None, root_workflow_id: str, root_run_id: str) -> str:
-    """Check the caller's token proof; returns the token's name.
+async def verify_caller(proof: dict | None, root_workflow_id: str, root_run_id: str) -> dict:
+    """Check the caller's token proof; returns who the caller is (app.auth.Caller as a
+    dict: name, admin or tenant, allowed environments).
 
     Async: it asks the Temporal server when the root workflow started. Failing is
     non-retryable: a wrong token stays wrong.
     """
-    from app.auth import auth_enabled
+    from app.auth import ANONYMOUS, auth_enabled
     from app.config import TEMPORAL_AUTH_MAX_SKEW_S
 
     info = activity.info()
     if not auth_enabled():
-        return "anonymous"
+        return ANONYMOUS.to_dict()
     try:
         started_at = await _root_start_time(root_workflow_id, root_run_id)
-        name = check_proof(proof, root_workflow_id, started_at, TEMPORAL_AUTH_MAX_SKEW_S)
+        caller = proof_caller(proof, root_workflow_id, started_at, TEMPORAL_AUTH_MAX_SKEW_S)
     except Unauthorized as e:
         activity.logger.warning("refused %s %s: %s", info.workflow_type, info.workflow_id, e)
         raise ApplicationError(str(e), type="Unauthorized", non_retryable=True) from None
-    activity.logger.info("%s %s started by %s", info.workflow_type, info.workflow_id, name)
-    return name
+    activity.logger.info("%s %s started by %s", info.workflow_type, info.workflow_id, caller.name)
+    return caller.to_dict()
 
 
 # Kept here rather than in app.temporal.policies so this module does not import the
@@ -237,6 +245,10 @@ VERIFY_CALLER_OPTIONS: dict[str, Any] = {
         non_retryable_error_types=["ValueError", "KeyError", "TypeError", "AttributeError"],
     ),
 }
+
+
+# Where the verified caller is left on the workflow object (see _AuthWorkflowInbound).
+CALLER_ATTR = "_agentshield_caller"
 
 
 class AuthWorkerInterceptor(temporalio.worker.Interceptor):
@@ -270,9 +282,12 @@ class _AuthWorkflowInbound(temporalio.worker.WorkflowInboundInterceptor):
                 (info.root.workflow_id, info.root.run_id) if info.root is not None
                 else (info.workflow_id, info.run_id)
             )
-            await workflow.execute_activity(
+            caller = await workflow.execute_activity(
                 verify_caller, args=[proof, root_id, root_run], **VERIFY_CALLER_OPTIONS,
             )
+            # Who started it, for the workflow to apply the same tenant / environment
+            # rules as the HTTP API (AgentShieldTestWorkflow passes it to its batch setup).
+            setattr(workflow.instance(), CALLER_ATTR, caller)
         return await super().execute_workflow(input)
 
 

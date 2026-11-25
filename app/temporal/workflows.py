@@ -487,6 +487,9 @@ class AgentShieldTestWorkflow:
                 "knowledge": req.knowledge,
                 "scenarios": req.scenarios,
                 "environment": req.environment,
+                # Who started this (checked by the auth interceptor): the batch setup lets
+                # a tenant's token test only its own agents in its allowed environments.
+                "caller": getattr(self, "_agentshield_caller", None),
             },
             **options_for(create_test_batch),
         )

@@ -9,7 +9,9 @@ from pydantic import BaseModel
 
 from app.core.adapter import AGENT_ERROR_SENTINEL, DEFAULT_REQUEST_TEMPLATE
 from app.core.mock_agent import MOCK_KIND
-from app.environment import current_environment, path_environment
+from app.access import current_tenant, owned
+from app.auth import Caller, request_caller
+from app.environment import current_environment, path_environment, require_allowed
 from app.db import (
     EnvironmentCopyError,
     copy_agent_environment,
@@ -137,10 +139,13 @@ def agent_in_env_or_error(agent_id: int, env: str) -> dict:
 
 
 @router.get("")
-def get_agents(env: str = Depends(current_environment)) -> dict:
-    """Every agent as seen in this environment (`environment_configured` false for an
-    agent that isn't set up here yet — it has no connection in this environment)."""
-    return {"agents": [_row_to_dict(a) for a in list_agents(env)], "environment": env}
+def get_agents(
+    env: str = Depends(current_environment), tenant: int | None = Depends(current_tenant),
+) -> dict:
+    """The tenant's agents as seen in this environment (`environment_configured` false for
+    an agent that isn't set up here yet — it has no connection in this environment)."""
+    return {"agents": [_row_to_dict(a) for a in list_agents(env) if owned(a, tenant)],
+            "environment": env}
 
 
 @router.get("/{agent_id}")
@@ -156,18 +161,22 @@ def get_one(agent_id: int, env: str = Depends(current_environment)) -> dict:
 
 
 @router.get("/{agent_id}/environments")
-def get_environments(agent_id: int) -> dict:
-    """Which environments this agent is set up in."""
+def get_environments(agent_id: int, caller: Caller = Depends(request_caller)) -> dict:
+    """Which of the caller's environments this agent is set up in."""
     if get_agent(agent_id) is None:
         raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
     return {"agent_id": agent_id,
-            "environments": [_env_to_dict(r) for r in list_agent_environments(agent_id)]}
+            "environments": [_env_to_dict(r) for r in list_agent_environments(agent_id)
+                             if caller.allows(r["environment"])]}
 
 
 @router.put("/{agent_id}/environments/{environment}")
-def put_environment(agent_id: int, environment: str, body: EnvironmentConnection) -> dict:
+def put_environment(
+    agent_id: int, environment: str, body: EnvironmentConnection,
+    caller: Caller = Depends(request_caller),
+) -> dict:
     """Set the agent up in an environment (or change that environment's connection)."""
-    env = path_environment(environment)
+    env = require_allowed(caller, path_environment(environment))
     a = get_agent(agent_id)
     if a is None:
         raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
@@ -191,12 +200,15 @@ def put_environment(agent_id: int, environment: str, body: EnvironmentConnection
 
 
 @router.post("/{agent_id}/environments/{environment}/copy-from/{source}")
-def copy_environment(agent_id: int, environment: str, source: str, body: CopyEnvironment) -> dict:
+def copy_environment(
+    agent_id: int, environment: str, source: str, body: CopyEnvironment,
+    caller: Caller = Depends(request_caller),
+) -> dict:
     """Set the agent up in `environment` by copying its `source` setup (request format,
     protocol, knowledge, flows and every customer context's test cases), with the target's
     own endpoint and auth. Its call source is not copied — set that up separately."""
-    target = path_environment(environment)
-    src = path_environment(source)
+    target = require_allowed(caller, path_environment(environment))
+    src = require_allowed(caller, path_environment(source))
     if target == src:
         raise HTTPException(status_code=400, detail="pick two different environments")
     a = get_agent(agent_id)
@@ -214,7 +226,10 @@ def copy_environment(agent_id: int, environment: str, source: str, body: CopyEnv
 
 
 @router.post("")
-def register(body: RegisterAgent, env: str = Depends(current_environment)) -> dict:
+def register(
+    body: RegisterAgent, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
+) -> dict:
     """Register a custom (black-box) agent. Faults won't be injected; trace = whatever it returns.
 
     Re-registering the same name+endpoint returns the existing agent instead of inserting a
@@ -239,6 +254,8 @@ def register(body: RegisterAgent, env: str = Depends(current_environment)) -> di
             raise HTTPException(status_code=422, detail=str(e))
 
     existing = get_agent_by_name_and_endpoint(body.name, body.endpoint_url, env)
+    if existing and not owned(existing, tenant):
+        existing = None  # another tenant's agent of the same name: this one is new
     if existing:
         update_agent_connection(
             existing["id"],
@@ -274,6 +291,7 @@ def register(body: RegisterAgent, env: str = Depends(current_environment)) -> di
         protocol_config=body.protocol_config,
         system_prompt=body.system_prompt,
         environment=env,
+        tenant_id=tenant,
     )
     return {"agent_id": agent_id}
 

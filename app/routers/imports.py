@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.access import current_tenant, owned
 from app.environment import current_environment
 
 from app.config import (
@@ -152,9 +153,10 @@ def _public(row: dict | None) -> dict | None:
     }
 
 
-def _agent_or_404(agent_id: int) -> dict:
+def _agent_or_404(agent_id: int, tenant: int | None = None) -> dict:
+    """The agent, or 404 (also for another tenant's agent)."""
     agent = get_agent(agent_id)
-    if agent is None:
+    if agent is None or not owned(agent, tenant):
         raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
     return dict(agent)
 
@@ -209,14 +211,17 @@ def _paths(obj, limit: int = 200) -> list[str]:
 
 
 @router.post("/call-sources/detect")
-async def detect_format(body: DetectIn, env: str = Depends(current_environment)) -> dict:
+async def detect_format(
+    body: DetectIn, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
+) -> dict:
     """Learn a platform's call-log layout from its own data, and preview the result.
 
     Fetches the call list (and one call, unless an example call was pasted), works out
     where the calls, turns, speaker and text are, and returns the mapping with a preview
     whose text is already REDACTED — no raw call content goes back to the browser.
     """
-    agent = _agent_or_404(body.agent_id) if body.agent_id is not None else {}
+    agent = _agent_or_404(body.agent_id, tenant) if body.agent_id is not None else {}
     try:
         conn = _clean_connection(body, *_saved(body.agent_id, env))
         if not conn["token"]:
@@ -303,18 +308,21 @@ async def detect_format(body: DetectIn, env: str = Depends(current_environment))
 
 
 @router.get("/call-sources")
-def all_sources(env: str = Depends(current_environment)) -> dict:
+def all_sources(
+    env: str = Depends(current_environment), tenant: int | None = Depends(current_tenant),
+) -> dict:
     """Every call source connected in this environment, newest first — the 'existing
     agents' list."""
     return {"call_sources": [
         {**_public(r), "agent_name": r["agent_name"], "call_log_only": r["agent_kind"] == CALL_LOG_KIND}
-        for r in list_call_sources(env)
+        for r in list_call_sources(env) if owned(r, tenant)
     ], "environment": env}
 
 
 @router.post("/call-sources/agents")
 async def create_agent_with_source(
     body: NewCallAgent, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
 ) -> dict:
     """Add a new agent and connect its call log in one step.
 
@@ -331,6 +339,8 @@ async def create_agent_with_source(
     if not name:
         raise HTTPException(status_code=400, detail="give the agent a name")
     existing = get_agent_by_name_and_kind(name, CALL_LOG_KIND)
+    if existing and not owned(existing, tenant):
+        existing = None  # another tenant's agent of the same name: this one is new
     if existing and get_call_source_for_agent(existing["id"], env):
         raise HTTPException(
             status_code=409,
@@ -370,6 +380,7 @@ async def create_agent_with_source(
             description=body.description.strip() or None,
             modality=body.modality,
             environment=env,
+            tenant_id=tenant,
         )
     row = upsert_call_source(
         agent_id, body.source.name.strip() or conn["host"], conn["base_url"], conn["token"],
@@ -472,8 +483,11 @@ async def list_source_calls(
 
 
 @router.post("/imports")
-async def import_and_analyse(body: ImportCalls, env: str = Depends(current_environment)) -> dict:
-    agent = _agent_or_404(body.agent_id)
+async def import_and_analyse(
+    body: ImportCalls, env: str = Depends(current_environment),
+    tenant: int | None = Depends(current_tenant),
+) -> dict:
+    agent = _agent_or_404(body.agent_id, tenant)
     source = get_call_source_for_agent(body.agent_id, env)
     if source is None:
         raise HTTPException(

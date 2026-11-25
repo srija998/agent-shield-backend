@@ -71,10 +71,12 @@ def customer_agent_in(customer_agent_id: int, agent_id: int | None, environment:
     return combo
 
 
-def agent_in(agent_id: int, environment: str) -> dict:
-    """The agent as set up in `environment`: 404 if there is no such agent, 409 if it is
-    not set up in that environment (never falls back to another environment)."""
-    if get_agent(agent_id) is None:
+def agent_in(agent_id: int, environment: str, tenant_id: int | None = None) -> dict:
+    """The agent as set up in `environment`: 404 if there is no such agent (or it belongs
+    to another tenant than `tenant_id`), 409 if it is not set up in that environment
+    (never falls back to another environment)."""
+    agent = get_agent(agent_id)
+    if agent is None or (tenant_id is not None and agent.get("tenant_id") not in (None, tenant_id)):
         raise LaunchError(404, f"agent {agent_id} not found")
     if get_agent_environment(agent_id, environment) is None:
         raise LaunchError(409, f"agent {agent_id} is not set up in {environment} yet")
@@ -112,7 +114,7 @@ def work_share(agent_count: int) -> int:
 
 
 def _validate(
-    targets: list[Target], environment: str,
+    targets: list[Target], environment: str, tenant_id: int | None = None,
 ) -> list[tuple[Target, list[dict], list[str]]]:
     """Check every target before anything is written, so a bad one rejects the whole
     request instead of leaving half a batch running."""
@@ -120,7 +122,7 @@ def _validate(
         raise LaunchError(400, "no agents were selected")
     prepared = []
     for t in targets:
-        agent_in(t.agent_id, environment)
+        agent_in(t.agent_id, environment, tenant_id)
         if t.customer_agent_id is not None:
             customer_agent_in(t.customer_agent_id, t.agent_id, environment)
         reviewed, sources = normalize_reviewed(t.scenarios or [])
@@ -140,6 +142,7 @@ def create_batch(
     request_id: str | None = None,
     save_suites: bool = True,
     environment: str = DEFAULT_ENVIRONMENT,
+    tenant_id: int | None = None,
 ) -> dict:
     """Validate, save the reviewed suites, and create the group and its runs.
 
@@ -160,12 +163,13 @@ def create_batch(
 
     Every run is made in `environment`: the agent is reached with that environment's
     settings, suites are saved to that environment's contexts, and the runs are labelled.
+    With `tenant_id`, only that tenant's agents can be tested (others are "not found").
     """
     try:
         environment = check_environment(environment)
     except ValueError as e:
         raise LaunchError(400, str(e)) from e
-    prepared = _validate(targets, environment)
+    prepared = _validate(targets, environment, tenant_id)
     share = work_share(len(prepared))
 
     # Persist exactly what is about to run, against its customer-agent combination.
