@@ -21,7 +21,12 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+# The temporalio wheel also ships the Rust source of its sdk-core (bridge/sdk-core). Nothing
+# loads it at runtime — the compiled temporal_sdk_bridge*.so is what runs, built from
+# bridge/Cargo.lock — but its Cargo.lock is what image scanners read, so it gets flagged for
+# crates the compiled bridge never contains (e.g. aws-smithy-json, CVE-2026-18140). Drop it.
+RUN pip install -r requirements.txt \
+ && rm -rf /opt/venv/lib/python3*/site-packages/temporalio/bridge/sdk-core
 
 # ---- 2. runtime -------------------------------------------------------------
 FROM python:3.12-slim AS runtime
