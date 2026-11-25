@@ -132,7 +132,8 @@ def _db_caller(row: dict | None) -> Caller | None:
         try:
             touch_api_token(row["id"])
         except Exception:
-            log.warning("could not record last use of token %s", row["id"], exc_info=True)
+            # Logs the api_tokens row id only — never the token or its fingerprint.
+            log.warning("could not record last use (api_tokens row id %s)", row["id"], exc_info=True)
     return Caller(
         name=row["name"], is_admin=row["is_admin"], tenant_id=row["tenant_id"],
         tenant_name=row.get("tenant_name"), environments=tuple(row["environments"] or ()),
