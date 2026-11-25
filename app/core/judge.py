@@ -337,7 +337,8 @@ def _conversation_agent(conv: dict) -> dict | None:
     """The agent a conversation was run against (via its run), or None if unknown."""
     try:
         run = get_run(conv["run_id"]) if conv.get("run_id") is not None else None
-        agent = get_agent(dict(run)["agent_id"]) if run else None
+        run = dict(run) if run else None
+        agent = get_agent(run["agent_id"], run.get("environment") or "dev") if run else None
     except Exception:
         return None
     return dict(agent) if agent else None

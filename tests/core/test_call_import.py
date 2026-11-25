@@ -49,8 +49,8 @@ def _use(monkeypatch, fail_on=None):
 def fake_db(monkeypatch):
     db = {"runs": [], "scenarios": [], "conversations": [], "messages": [], "calls": {}}
 
-    def insert_run(agent_id, group_id=None, customer_agent_id=None, source="test"):
-        db["runs"].append({"agent_id": agent_id, "source": source})
+    def insert_run(agent_id, group_id=None, customer_agent_id=None, source="test", environment="dev"):
+        db["runs"].append({"agent_id": agent_id, "source": source, "environment": environment})
         return 100 + len(db["runs"])
 
     def insert_scenario(run_id, s):
@@ -61,8 +61,9 @@ def fake_db(monkeypatch):
         db["conversations"].append((run_id, scenario_id, imported_call_id))
         return len(db["conversations"])
 
-    def upsert_imported_call(agent_id, external_id, call_source_id, source_format, facts):
-        key = (agent_id, external_id)
+    def upsert_imported_call(agent_id, external_id, call_source_id, source_format, facts,
+                             environment="dev"):
+        key = (agent_id, external_id) if environment == "dev" else (agent_id, environment, external_id)
         rec = db["calls"].setdefault(key, {"id": 500 + len(db["calls"])})
         rec.update(call_source_id=call_source_id, source_format=source_format, **facts)
         return rec["id"]
@@ -76,7 +77,7 @@ def fake_db(monkeypatch):
     monkeypatch.setattr(call_import, "insert_conversation", insert_conversation)
     monkeypatch.setattr(call_import, "insert_message", insert_message)
     monkeypatch.setattr(call_import, "upsert_imported_call", upsert_imported_call)
-    monkeypatch.setattr(call_import, "get_agent", lambda agent_id: AGENT)
+    monkeypatch.setattr(call_import, "get_agent", lambda agent_id, *_: AGENT)
     return db
 
 
@@ -84,7 +85,9 @@ async def test_import_stores_redacted_calls_as_an_imported_run(monkeypatch, fake
     fetched = _use(monkeypatch)
     run_id = await call_import.import_calls(SOURCE, AGENT, ["abcdef12", "abcdef34"])
 
-    assert run_id == 101 and fake_db["runs"] == [{"agent_id": 7, "source": "imported"}]
+    assert run_id == 101 and fake_db["runs"] == [
+        {"agent_id": 7, "source": "imported", "environment": "dev"}
+    ]
     assert fetched == ["abcdef12", "abcdef34"]
     assert len(fake_db["scenarios"]) == 2
     s = fake_db["scenarios"][0]

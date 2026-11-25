@@ -36,9 +36,113 @@ def now_iso() -> str:
 # ---------------------------------------------------------------------------
 # Small query helpers (no ORM). Rows come back as dicts.
 # ---------------------------------------------------------------------------
-def get_agent(agent_id: int) -> dict | None:
+# ---------------------------------------------------------------------------
+# Environments of the agent under test (dev / qa / uat ...). The settings below live in
+# agent_environments, one row per agent per environment. The same columns on `agents`
+# mirror the 'dev' row (kept so a downgrade of migration 0007 loses nothing).
+# ---------------------------------------------------------------------------
+ENV_SETTINGS = (
+    "endpoint_url", "auth_header", "request_template", "response_path", "http_method",
+    "query_param_map", "voice_protocol", "protocol_config", "knowledge", "knowledge_name",
+    "system_prompt",
+)
+# NOT NULL columns of agent_environments, and the value a new row gets when none is given.
+_ENV_DEFAULTS = {"http_method": "POST", "voice_protocol": "http_json"}
+# None for these means "keep what is stored" (same rule as update_agent_connection).
+_ENV_KEEP_IF_NONE = ("protocol_config", "system_prompt")
+MIRROR_ENVIRONMENT = "dev"
+
+
+def _overlay(agent: dict, env_row: dict | None, environment: str) -> dict:
+    """The agent as seen in one environment: that environment's settings over the agent
+    row. An environment that isn't set up has no settings (all None)."""
+    a = dict(agent)
+    for c in ENV_SETTINGS:
+        a[c] = env_row[c] if env_row is not None else None
+    a["environment"] = environment
+    a["environment_configured"] = env_row is not None
+    return a
+
+
+def get_agent(agent_id: int, environment: str | None = None) -> dict | None:
+    """The agent row. With `environment`: the agent as set up in that environment (its
+    URL, auth, protocol, knowledge...), or None when it isn't set up there — callers that
+    need to tell "no such agent" from "not set up here" use get_agent_environment."""
     conn = get_conn()
     row = conn.execute("SELECT * FROM agents WHERE id = %s", (agent_id,)).fetchone()
+    if row is None or environment is None:
+        conn.close()
+        return row
+    env_row = conn.execute(
+        "SELECT * FROM agent_environments WHERE agent_id = %s AND environment = %s",
+        (agent_id, environment),
+    ).fetchone()
+    conn.close()
+    return _overlay(row, env_row, environment) if env_row is not None else None
+
+
+def get_agent_environment(agent_id: int, environment: str) -> dict | None:
+    """The agent_environments row for this agent + environment, or None."""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM agent_environments WHERE agent_id = %s AND environment = %s",
+        (agent_id, environment),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def list_agent_environments(agent_id: int) -> list[dict]:
+    """Every environment this agent is set up in, oldest first."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM agent_environments WHERE agent_id = %s ORDER BY id", (agent_id,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def _upsert_env_row(conn, agent_id: int, environment: str, values: dict) -> None:
+    """Create or update one agent_environments row with the given settings only.
+
+    Settings not in `values` keep their stored value (or the column default on insert).
+    None for protocol_config / system_prompt also keeps the stored value. When the
+    environment is the mirrored one ('dev'), the same settings are written to `agents`.
+    """
+    values = {k: v for k, v in values.items() if k in ENV_SETTINGS}
+    insert_vals = {**_ENV_DEFAULTS, **{k: v for k, v in values.items() if v is not None or k not in _ENV_DEFAULTS}}
+    cols = list(insert_vals)
+    now = now_iso()
+    updates = [
+        f"{c} = COALESCE(EXCLUDED.{c}, agent_environments.{c})" if c in _ENV_KEEP_IF_NONE or c in _ENV_DEFAULTS
+        else f"{c} = EXCLUDED.{c}"
+        for c in values
+    ]
+    updates.append("updated_at = EXCLUDED.updated_at")
+    conn.execute(
+        f"""INSERT INTO agent_environments
+               (agent_id, environment, {", ".join(cols) + "," if cols else ""} created_at, updated_at)
+            VALUES (%s, %s, {"%s, " * len(cols)}%s, %s)
+            ON CONFLICT (agent_id, environment) DO UPDATE SET {", ".join(updates)}""",
+        (agent_id, environment, *(insert_vals[c] for c in cols), now, now),
+    )
+    if environment == MIRROR_ENVIRONMENT and values:
+        sets = ", ".join(
+            f"{c} = COALESCE(%s, {c})" if c in _ENV_KEEP_IF_NONE or c in _ENV_DEFAULTS else f"{c} = %s"
+            for c in values
+        )
+        conn.execute(f"UPDATE agents SET {sets} WHERE id = %s", (*values.values(), agent_id))
+
+
+def set_agent_environment(agent_id: int, environment: str, settings: dict) -> dict:
+    """Set up (or update) the agent in one environment. Returns the stored row."""
+    conn = get_conn()
+    _upsert_env_row(conn, agent_id, environment, settings)
+    row = conn.execute(
+        "SELECT * FROM agent_environments WHERE agent_id = %s AND environment = %s",
+        (agent_id, environment),
+    ).fetchone()
+    conn.commit()
     conn.close()
     return row
 
@@ -52,11 +156,21 @@ def get_agent_by_kind(kind: str) -> dict | None:
     return row
 
 
-def list_agents() -> list[dict]:
+def list_agents(environment: str | None = None) -> list[dict]:
+    """Every agent. With `environment`: each as seen in that environment, flagged with
+    `environment_configured` (an agent not set up there has no settings)."""
     conn = get_conn()
     rows = conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
+    if environment is None:
+        conn.close()
+        return rows
+    env_rows = {
+        r["agent_id"]: r for r in conn.execute(
+            "SELECT * FROM agent_environments WHERE environment = %s", (environment,)
+        ).fetchall()
+    }
     conn.close()
-    return rows
+    return [_overlay(r, env_rows.get(r["id"]), environment) for r in rows]
 
 
 def insert_agent(
@@ -74,7 +188,9 @@ def insert_agent(
     reports_flow_signals: bool | None = None,
     protocol_config: str | None = None,
     system_prompt: str | None = None,
+    environment: str = MIRROR_ENVIRONMENT,
 ) -> int:
+    """A new agent, set up in `environment` with the given connection."""
     conn = get_conn()
     cur = conn.execute(
         """INSERT INTO agents
@@ -89,6 +205,13 @@ def insert_agent(
          system_prompt),
     )
     agent_id = cur.fetchone()["id"]
+    _upsert_env_row(conn, agent_id, environment, {
+        "endpoint_url": endpoint_url, "auth_header": auth_header,
+        "request_template": request_template, "response_path": response_path,
+        "http_method": http_method, "query_param_map": query_param_map,
+        "voice_protocol": voice_protocol, "protocol_config": protocol_config,
+        "system_prompt": system_prompt,
+    })
     conn.commit()
     conn.close()
     return agent_id
@@ -106,8 +229,10 @@ def update_agent_connection(
     reports_flow_signals: bool | None = None,
     protocol_config: str | None = None,
     system_prompt: str | None = None,
+    environment: str = MIRROR_ENVIRONMENT,
 ) -> None:
-    """Refresh a re-registered agent's connection details in place.
+    """Refresh a re-registered agent's connection details in place (in `environment`;
+    modality and reports_flow_signals belong to the agent itself).
 
     Re-registering the same name+endpoint (POST /agents) reuses the existing row so
     its customer context and stored test cases stay attached — but that means a
@@ -122,16 +247,17 @@ def update_agent_connection(
     """
     conn = get_conn()
     conn.execute(
-        """UPDATE agents SET auth_header = %s, request_template = %s, response_path = %s,
-           modality = %s, voice_protocol = %s, http_method = %s, query_param_map = %s,
-           reports_flow_signals = COALESCE(%s, reports_flow_signals),
-           protocol_config = COALESCE(%s, protocol_config),
-           system_prompt = COALESCE(%s, system_prompt)
+        """UPDATE agents SET modality = %s,
+           reports_flow_signals = COALESCE(%s, reports_flow_signals)
            WHERE id = %s""",
-        (auth_header, request_template, response_path, modality, voice_protocol,
-         http_method, query_param_map, reports_flow_signals, protocol_config,
-         system_prompt, agent_id),
+        (modality, reports_flow_signals, agent_id),
     )
+    _upsert_env_row(conn, agent_id, environment, {
+        "auth_header": auth_header, "request_template": request_template,
+        "response_path": response_path, "voice_protocol": voice_protocol,
+        "http_method": http_method, "query_param_map": query_param_map,
+        "protocol_config": protocol_config, "system_prompt": system_prompt,
+    })
     conn.commit()
     conn.close()
 
@@ -143,13 +269,15 @@ def update_agent_description(agent_id: int, description: str) -> None:
     conn.close()
 
 
-def set_agent_knowledge(agent_id: int, knowledge: str, knowledge_name: str | None = None) -> None:
-    """Attach the uploaded docs to the agent so later runs can ground themselves on them."""
+def set_agent_knowledge(
+    agent_id: int, knowledge: str, knowledge_name: str | None = None,
+    environment: str = MIRROR_ENVIRONMENT,
+) -> None:
+    """Attach the uploaded docs to the agent in `environment`, so later runs there can
+    ground themselves on them."""
     conn = get_conn()
-    conn.execute(
-        "UPDATE agents SET knowledge = %s, knowledge_name = %s WHERE id = %s",
-        (knowledge, knowledge_name, agent_id),
-    )
+    _upsert_env_row(conn, agent_id, environment,
+                    {"knowledge": knowledge, "knowledge_name": knowledge_name})
     conn.commit()
     conn.close()
 
@@ -157,11 +285,12 @@ def set_agent_knowledge(agent_id: int, knowledge: str, knowledge_name: str | Non
 import json as _json
 
 
-def insert_run_group() -> int:
+def insert_run_group(environment: str = MIRROR_ENVIRONMENT) -> int:
     """Create the batch that a set of same-click runs belong to."""
     conn = get_conn()
     cur = conn.execute(
-        "INSERT INTO run_groups (created_at) VALUES (%s) RETURNING id", (now_iso(),)
+        "INSERT INTO run_groups (created_at, environment) VALUES (%s, %s) RETURNING id",
+        (now_iso(), environment),
     )
     gid = cur.fetchone()["id"]
     conn.commit()
@@ -174,6 +303,7 @@ def insert_run(
     group_id: int | None = None,
     customer_agent_id: int | None = None,
     source: str = "test",
+    environment: str = MIRROR_ENVIRONMENT,
 ) -> int:
     """One run against one agent. `group_id` ties it to the batch it was launched with.
 
@@ -181,9 +311,10 @@ def insert_run(
     from a call source (app.core.call_import)."""
     conn = get_conn()
     cur = conn.execute(
-        """INSERT INTO runs (agent_id, status, started_at, group_id, customer_agent_id, source)
-           VALUES (%s, 'running', %s, %s, %s, %s) RETURNING id""",
-        (agent_id, now_iso(), group_id, customer_agent_id, source),
+        """INSERT INTO runs (agent_id, status, started_at, group_id, customer_agent_id, source,
+                             environment)
+           VALUES (%s, 'running', %s, %s, %s, %s, %s) RETURNING id""",
+        (agent_id, now_iso(), group_id, customer_agent_id, source, environment),
     )
     run_id = cur.fetchone()["id"]
     conn.commit()
@@ -192,7 +323,8 @@ def insert_run(
 
 
 def insert_run_batch(
-    request_id: str, targets: list[tuple[int, int | None]]
+    request_id: str, targets: list[tuple[int, int | None]],
+    environment: str = MIRROR_ENVIRONMENT,
 ) -> tuple[int, list[int], bool]:
     """Create a batch and one run per (agent_id, customer_agent_id), all in ONE transaction,
     tagged with `request_id`. Returns (group_id, run_ids in target order, created).
@@ -205,9 +337,9 @@ def insert_run_batch(
     conn = get_conn()
     try:
         row = conn.execute(
-            """INSERT INTO run_groups (created_at, request_id) VALUES (%s, %s)
+            """INSERT INTO run_groups (created_at, request_id, environment) VALUES (%s, %s, %s)
                ON CONFLICT (request_id) DO NOTHING RETURNING id""",
-            (now_iso(), request_id),
+            (now_iso(), request_id, environment),
         ).fetchone()
         if row is None:
             gid = conn.execute(
@@ -222,9 +354,10 @@ def insert_run_batch(
         run_ids = []
         for agent_id, customer_agent_id in targets:
             run_ids.append(conn.execute(
-                """INSERT INTO runs (agent_id, status, started_at, group_id, customer_agent_id, source)
-                   VALUES (%s, 'running', %s, %s, %s, 'test') RETURNING id""",
-                (agent_id, now_iso(), gid, customer_agent_id),
+                """INSERT INTO runs (agent_id, status, started_at, group_id, customer_agent_id,
+                                     source, environment)
+                   VALUES (%s, 'running', %s, %s, %s, 'test', %s) RETURNING id""",
+                (agent_id, now_iso(), gid, customer_agent_id, environment),
             ).fetchone()["id"])
         conn.commit()
         return gid, run_ids, True
@@ -597,16 +730,20 @@ def get_or_create_customer(name: str) -> int:
     return cid
 
 
-def get_agent_by_name_and_endpoint(name: str, endpoint_url: str) -> dict | None:
-    """The agent row for this exact name+endpoint, if it was already registered.
+def get_agent_by_name_and_endpoint(
+    name: str, endpoint_url: str, environment: str = MIRROR_ENVIRONMENT,
+) -> dict | None:
+    """The agent row registered with this exact name, and this endpoint in `environment`.
 
     Reconnecting the same agent must reuse its row so its customer context and stored
     test cases stay attached instead of forking a duplicate.
     """
     conn = get_conn()
     row = conn.execute(
-        "SELECT * FROM agents WHERE name = %s AND endpoint_url = %s ORDER BY id LIMIT 1",
-        (name, endpoint_url),
+        """SELECT a.* FROM agents a
+           JOIN agent_environments e ON e.agent_id = a.id AND e.environment = %s
+           WHERE a.name = %s AND e.endpoint_url = %s ORDER BY a.id LIMIT 1""",
+        (environment, name, endpoint_url),
     ).fetchone()
     conn.close()
     return row
@@ -642,17 +779,20 @@ def get_or_create_customer_agent(customer_id: int, agent_id: int, environment: s
     return caid
 
 
-def list_customer_agents() -> list[dict]:
-    """Every customer-agent combination, with the customer, agent names, modality and kind joined in."""
+def list_customer_agents(environment: str | None = None) -> list[dict]:
+    """Every customer-agent combination (in `environment`, when given), with the customer,
+    agent names, modality and kind joined in."""
     conn = get_conn()
     rows = conn.execute(
-        """SELECT ca.id, ca.customer_id, ca.agent_id,
+        """SELECT ca.id, ca.customer_id, ca.agent_id, ca.environment,
                   c.name AS customer_name, a.name AS agent_name, a.modality AS agent_modality,
                   a.kind AS agent_kind
            FROM customer_agents ca
            JOIN customers c ON c.id = ca.customer_id
            JOIN agents a    ON a.id = ca.agent_id
-           ORDER BY c.id, a.id"""
+           WHERE %(env)s::text IS NULL OR ca.environment = %(env)s
+           ORDER BY c.id, a.id""",
+        {"env": environment},
     ).fetchall()
     conn.close()
     return rows
@@ -724,7 +864,7 @@ def get_customer_agent(customer_agent_id: int) -> dict | None:
     """One customer-agent combination with the customer, agent names, and modality joined in."""
     conn = get_conn()
     row = conn.execute(
-        """SELECT ca.id, ca.customer_id, ca.agent_id,
+        """SELECT ca.id, ca.customer_id, ca.agent_id, ca.environment,
                   c.name AS customer_name, a.name AS agent_name, a.modality AS agent_modality
            FROM customer_agents ca
            JOIN customers c ON c.id = ca.customer_id
@@ -736,7 +876,9 @@ def get_customer_agent(customer_agent_id: int) -> dict | None:
     return row
 
 
-def get_customer_agent_by_agent_id(agent_id: int) -> dict | None:
+def get_customer_agent_by_agent_id(
+    agent_id: int, environment: str = MIRROR_ENVIRONMENT,
+) -> dict | None:
     """The first customer-agent context for this agent, if one already exists.
 
     Same joined shape as get_customer_agent, filtered by agent instead of by combo id.
@@ -746,39 +888,45 @@ def get_customer_agent_by_agent_id(agent_id: int) -> dict | None:
     """
     conn = get_conn()
     row = conn.execute(
-        """SELECT ca.id, ca.customer_id, ca.agent_id,
+        """SELECT ca.id, ca.customer_id, ca.agent_id, ca.environment,
                   c.name AS customer_name, a.name AS agent_name, a.modality AS agent_modality
            FROM customer_agents ca
            JOIN customers c ON c.id = ca.customer_id
            JOIN agents a    ON a.id = ca.agent_id
-           WHERE ca.agent_id = %s
+           WHERE ca.agent_id = %s AND ca.environment = %s
            ORDER BY ca.id LIMIT 1""",
-        (agent_id,),
+        (agent_id, environment),
     ).fetchone()
     conn.close()
     return row
 
 
-def default_customer_agent(agent_id: int) -> int:
+def default_customer_agent(agent_id: int, environment: str = MIRROR_ENVIRONMENT) -> int:
     """The customer-agent context for an agent connected through "Connect Your AI Agent".
 
     Test cases hang off a customer_agents row, and these agents have no customer yet, so
     each one gets its own generated "New Customer N". Creating this row is what makes the
     agent show up in Existing Agent Testing — which is why it happens on save, not on
     connect. Reused on every later save, so revisiting the flow adds no duplicates.
+
+    One context per environment. An agent that already has its "New Customer N" in
+    another environment keeps the same customer here, so it reads the same everywhere.
     """
     conn = get_conn()
     like = f"{NEW_CUSTOMER_PREFIX} %"
     existing = conn.execute(
-        """SELECT ca.id FROM customer_agents ca
+        """SELECT ca.id, ca.customer_id, ca.environment FROM customer_agents ca
            JOIN customers c ON c.id = ca.customer_id
            WHERE ca.agent_id = %s AND c.name LIKE %s
-           ORDER BY ca.id LIMIT 1""",
-        (agent_id, like),
+           ORDER BY (ca.environment = %s) DESC, ca.id LIMIT 1""",
+        (agent_id, like, environment),
     ).fetchone()
-    if existing:
+    if existing and existing["environment"] == environment:
         conn.close()
         return existing["id"]
+    if existing:
+        conn.close()
+        return get_or_create_customer_agent(existing["customer_id"], agent_id, environment)
     # First save for this agent — take the next free number.
     taken = conn.execute("SELECT name FROM customers WHERE name LIKE %s", (like,)).fetchall()
     conn.close()
@@ -787,7 +935,7 @@ def default_customer_agent(agent_id: int) -> int:
         if (tail := r["name"][len(NEW_CUSTOMER_PREFIX):].strip()).isdigit()
     ]
     name = f"{NEW_CUSTOMER_PREFIX} {max(used, default=0) + 1}"
-    return get_or_create_customer_agent(get_or_create_customer(name), agent_id)
+    return get_or_create_customer_agent(get_or_create_customer(name), agent_id, environment)
 
 
 def replace_test_cases(customer_agent_id: int, cases: list[dict], sources: list[str] | None = None) -> int:
@@ -837,16 +985,17 @@ def insert_agent_flow(
     nodes: list[dict],
     edges: list[dict],
     extraction_method: str = "deterministic",
+    environment: str = MIRROR_ENVIRONMENT,
 ) -> int:
     """Store one uploaded+parsed flow definition as a new version for this agent."""
     conn = get_conn()
     cur = conn.execute(
         """INSERT INTO agent_flows
            (agent_id, name, source_format, raw_source, nodes_json, edges_json,
-            created_at, extraction_method)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            created_at, extraction_method, environment)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
         (agent_id, name, source_format, raw_source,
-         _json.dumps(nodes), _json.dumps(edges), now_iso(), extraction_method),
+         _json.dumps(nodes), _json.dumps(edges), now_iso(), extraction_method, environment),
     )
     flow_id = cur.fetchone()["id"]
     conn.commit()
@@ -854,15 +1003,15 @@ def insert_agent_flow(
     return flow_id
 
 
-def list_agent_flows(agent_id: int) -> list[dict]:
+def list_agent_flows(agent_id: int, environment: str = MIRROR_ENVIRONMENT) -> list[dict]:
     """Every uploaded flow version for this agent, newest first. No nodes/edges payload
     — callers wanting those fetch the single flow via get_agent_flow.
     """
     conn = get_conn()
     rows = conn.execute(
-        """SELECT id, agent_id, name, source_format, created_at, extraction_method
-           FROM agent_flows WHERE agent_id = %s ORDER BY id DESC""",
-        (agent_id,),
+        """SELECT id, agent_id, name, source_format, created_at, extraction_method, environment
+           FROM agent_flows WHERE agent_id = %s AND environment = %s ORDER BY id DESC""",
+        (agent_id, environment),
     ).fetchall()
     conn.close()
     return rows
@@ -1023,13 +1172,16 @@ def delete_call_source(agent_id: int, environment: str = "dev") -> bool:
     return cur.rowcount > 0
 
 
-def list_call_sources() -> list[dict]:
-    """Every call source with its agent's name and kind, newest first."""
+def list_call_sources(environment: str | None = None) -> list[dict]:
+    """Every call source (in `environment`, when given) with its agent's name and kind,
+    newest first."""
     conn = get_conn()
     rows = conn.execute(
         """SELECT cs.*, a.name AS agent_name, a.kind AS agent_kind
            FROM call_sources cs JOIN agents a ON a.id = cs.agent_id
-           ORDER BY cs.updated_at DESC"""
+           WHERE %(env)s::text IS NULL OR cs.environment = %(env)s
+           ORDER BY cs.updated_at DESC""",
+        {"env": environment},
     ).fetchall()
     conn.close()
     return rows
@@ -1130,3 +1282,108 @@ def get_run_source(run_id: int) -> str:
     row = conn.execute("SELECT source FROM runs WHERE id = %s", (run_id,)).fetchone()
     conn.close()
     return (row or {}).get("source") or "test"
+
+
+# ---------------------------------------------------------------------------
+# Copying an agent's setup from one environment to another
+# ---------------------------------------------------------------------------
+def _insert_copy(conn, table: str, row: dict, overrides: dict) -> int:
+    """Insert a copy of `row` into `table` (new id) with `overrides` applied."""
+    data = {k: v for k, v in dict(row).items() if k != "id"}
+    data.update(overrides)
+    cols = list(data)
+    return conn.execute(
+        f"INSERT INTO {table} ({", ".join(cols)}) VALUES ({", ".join(["%s"] * len(cols))}) RETURNING id",
+        tuple(data[c] for c in cols),
+    ).fetchone()["id"]
+
+
+class EnvironmentCopyError(Exception):
+    """The copy cannot be made as asked (message says why)."""
+
+
+def copy_agent_environment(
+    agent_id: int, source: str, target: str, connection: dict,
+) -> dict:
+    """Set the agent up in `target` from its `source` setup, in one transaction.
+
+    Copies the settings (with `connection` — at least the target's own endpoint_url and
+    auth_header — applied on top, so the target never silently points at the source's
+    deployment), every flow (with its saved scenarios), and each customer context's test
+    cases (flow-node test cases re-pointed at the copied flows). The call source is NOT
+    copied: it is where that environment's real calls live, so it is set up on its own.
+
+    Refuses when `target` is already set up. Returns how much was copied.
+    """
+    conn = get_conn()
+    try:
+        src = conn.execute(
+            "SELECT * FROM agent_environments WHERE agent_id = %s AND environment = %s",
+            (agent_id, source),
+        ).fetchone()
+        if src is None:
+            raise EnvironmentCopyError(f"the agent is not set up in {source}")
+        if conn.execute(
+            "SELECT 1 FROM agent_environments WHERE agent_id = %s AND environment = %s",
+            (agent_id, target),
+        ).fetchone():
+            raise EnvironmentCopyError(f"the agent is already set up in {target}")
+
+        settings = {c: src[c] for c in ENV_SETTINGS}
+        settings.update({k: v for k, v in connection.items() if k in ENV_SETTINGS})
+        _upsert_env_row(conn, agent_id, target, settings)
+
+        flow_ids: dict[int, int] = {}
+        flows = conn.execute(
+            "SELECT * FROM agent_flows WHERE agent_id = %s AND environment = %s ORDER BY id",
+            (agent_id, source),
+        ).fetchall()
+        scenarios_copied = 0
+        for f in flows:
+            new_id = _insert_copy(conn, "agent_flows", f, {"environment": target})
+            flow_ids[f["id"]] = new_id
+            for fs in conn.execute(
+                "SELECT * FROM flow_scenarios WHERE flow_id = %s ORDER BY id", (f["id"],)
+            ).fetchall():
+                _insert_copy(conn, "flow_scenarios", fs, {"flow_id": new_id})
+                scenarios_copied += 1
+
+        cases_copied = 0
+        now = now_iso()
+        for ca in conn.execute(
+            "SELECT * FROM customer_agents WHERE agent_id = %s AND environment = %s ORDER BY id",
+            (agent_id, source),
+        ).fetchall():
+            new_ca = conn.execute(
+                """INSERT INTO customer_agents (customer_id, agent_id, environment, created_at)
+                   VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (customer_id, agent_id, environment)
+                   DO UPDATE SET customer_id = EXCLUDED.customer_id RETURNING id""",
+                (ca["customer_id"], agent_id, target, now),
+            ).fetchone()["id"]
+            if conn.execute(
+                "SELECT 1 FROM test_cases WHERE customer_agent_id = %s LIMIT 1", (new_ca,)
+            ).fetchone():
+                continue  # the target context already has its own suite: keep it
+            for tc in conn.execute(
+                "SELECT * FROM test_cases WHERE customer_agent_id = %s ORDER BY id", (ca["id"],)
+            ).fetchall():
+                overrides = {"customer_agent_id": new_ca, "created_at": now}
+                if tc.get("flow_id") is not None:
+                    overrides["flow_id"] = flow_ids.get(tc["flow_id"])
+                _insert_copy(conn, "test_cases", tc, overrides)
+                cases_copied += 1
+
+        conn.commit()
+        return {
+            "environment": target,
+            "copied_from": source,
+            "flows": len(flows),
+            "flow_scenarios": scenarios_copied,
+            "test_cases": cases_copied,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()

@@ -76,6 +76,21 @@ LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 # "text" (readable, default) or "json" (one JSON object per line, for log collectors).
 LOG_FORMAT: str = os.getenv("LOG_FORMAT", "text").lower()
 
+# --- Environments of the agents under test -------------------------------------
+# An agent under test (e.g. Maya) can be deployed as dev, qa, uat... Each environment has
+# its own connection, knowledge, test cases, flows, call source and runs, all in this one
+# database. The UI sends the chosen one as the X-AgentShield-Env header; a request without
+# it uses DEFAULT_ENVIRONMENT. Names are lowercase identifiers.
+ENVIRONMENTS: list[str] = env_list("ENVIRONMENTS", "dev,qa,uat")
+DEFAULT_ENVIRONMENT: str = os.getenv("DEFAULT_ENVIRONMENT", "dev").strip()
+for _env_name in ENVIRONMENTS:
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", _env_name):
+        raise ValueError(f"ENVIRONMENTS entries must be lowercase names, got {_env_name!r}")
+if DEFAULT_ENVIRONMENT not in ENVIRONMENTS:
+    raise ValueError(
+        f"DEFAULT_ENVIRONMENT {DEFAULT_ENVIRONMENT!r} is not in ENVIRONMENTS {ENVIRONMENTS}"
+    )
+
 # --- Startup seeding ---------------------------------------------------------
 # On API startup, create the sample agents + demo customers from mapping.yaml /
 # inventory.yaml if they don't exist. Handy locally and for demos; set to false in an

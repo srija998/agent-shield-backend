@@ -83,6 +83,9 @@ class AgentTestInput:
     # How many of this run's activities may be in flight at once — its fair share of the
     # worker's pool, so sibling agents progress together instead of queueing behind it.
     work_share: int = DEFAULT_WORK_SHARE
+    # Which environment of the agent this run tests (its URL, auth, knowledge...). The
+    # run row carries it too; inputs from before environments existed mean "dev".
+    environment: str = "dev"
 
 
 @dataclass
@@ -144,7 +147,7 @@ class AgentTestWorkflow:
     async def run(self, inp: AgentTestInput) -> dict:
         try:
             agent = await workflow.execute_activity(
-                load_agent, inp.agent_id, **options_for(load_agent)
+                load_agent, args=[inp.agent_id, inp.environment], **options_for(load_agent)
             )
             if agent is None:
                 # A data condition, not a system failure: the workflow completes.
@@ -439,6 +442,9 @@ class AgentShieldRequest:
     # A suite to run as is. Pass the previous result's "suite" back here to test the next
     # attempt with the same scenarios; leave empty to generate a fresh suite.
     scenarios: list[dict] | None = None
+    # Which environment of the agent to test: "dev", "qa", "uat"... (ENVIRONMENTS). The
+    # agent must be set up there; the result says which one was tested.
+    environment: str = "dev"
 
 
 # Registered as "agentshield": the name outside callers (Maya's loop) start it by.
@@ -480,6 +486,7 @@ class AgentShieldTestWorkflow:
                 "guidance": req.guidance,
                 "knowledge": req.knowledge,
                 "scenarios": req.scenarios,
+                "environment": req.environment,
             },
             **options_for(create_test_batch),
         )

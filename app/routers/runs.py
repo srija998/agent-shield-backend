@@ -5,17 +5,24 @@ request, write the run rows so the client immediately has ids to poll, and submi
 RunGroupWorkflow. They never wait for a run — progress is read back from PostgreSQL by
 GET /runs/group/{id}, which is why none of this is visible to the frontend.
 """
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.config import TEMPORAL_TASK_QUEUE
 from app.core.activities import prepare_scenarios
-from app.core.launch import LaunchError, Target, create_batch, normalize_reviewed, save_reviewed
+from app.core.launch import (
+    LaunchError,
+    Target,
+    agent_in,
+    create_batch,
+    normalize_reviewed,
+    save_reviewed,
+)
+from app.environment import current_environment
 from app.core.report import report_payload
 from app.temporal.client import get_client
 from app.temporal.workflows import AgentTestInput, RunGroupInput, RunGroupWorkflow
 from app.db import (
-    get_agent,
     get_run,
     get_runs_for_group,
     run_counts,
@@ -82,27 +89,34 @@ def _http(e: LaunchError) -> HTTPException:
     return HTTPException(status_code=e.status_code, detail=e.detail)
 
 
+def _agent(agent_id: int, env: str) -> dict:
+    """The agent as set up in this environment (404 / 409 otherwise)."""
+    try:
+        return agent_in(agent_id, env)
+    except LaunchError as e:
+        raise _http(e) from e
+
+
 @router.post("/test-cases")
-def save_test_cases(body: CreateRun) -> dict:
+def save_test_cases(body: CreateRun, env: str = Depends(current_environment)) -> dict:
     """Save the reviewed suite without running it. Same storage path as POST /runs."""
-    if get_agent(body.agent_id) is None:
-        raise HTTPException(status_code=404, detail=f"agent {body.agent_id} not found")
+    _agent(body.agent_id, env)
     reviewed, sources = normalize_reviewed(body.scenarios)
     if not reviewed:
         raise HTTPException(status_code=400, detail="the submitted test suite is empty or invalid")
     try:
-        combo_id = save_reviewed(body.agent_id, body.customer_agent_id, reviewed, sources)
+        combo_id = save_reviewed(body.agent_id, body.customer_agent_id, reviewed, sources, env)
     except LaunchError as e:
         raise _http(e) from e
-    return {"customer_agent_id": combo_id, "saved": len(reviewed)}
+    return {"customer_agent_id": combo_id, "saved": len(reviewed), "environment": env}
 
 
 @router.post("/scenarios")
-async def generate_run_scenarios(body: GenerateScenarios) -> dict:
+async def generate_run_scenarios(
+    body: GenerateScenarios, env: str = Depends(current_environment),
+) -> dict:
     """Stage 1 — generate the test suite for review. Executes nothing, persists nothing."""
-    agent = get_agent(body.agent_id)
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"agent {body.agent_id} not found")
+    agent = _agent(body.agent_id, env)
     scenarios = await prepare_scenarios(
         dict(agent), body.tests, body.guidance, body.knowledge, body.existing or None,
     )
@@ -110,15 +124,15 @@ async def generate_run_scenarios(body: GenerateScenarios) -> dict:
 
 
 @router.post("/scenarios/one")
-async def generate_one_scenario(body: GenerateOne) -> dict:
+async def generate_one_scenario(
+    body: GenerateOne, env: str = Depends(current_environment),
+) -> dict:
     """Generate a SINGLE test case from the user's description, for the Add Test Case dialog.
 
     Reuses the same generation pipeline as the full suite — the description becomes the
     guidance — then returns the one case that best matches the requested category.
     """
-    agent = get_agent(body.agent_id)
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"agent {body.agent_id} not found")
+    agent = _agent(body.agent_id, env)
 
     scenarios = await prepare_scenarios(dict(agent), [body.test_type], body.description, "")
     if not scenarios:
@@ -132,7 +146,7 @@ async def generate_one_scenario(body: GenerateOne) -> dict:
 
 
 async def _launch_group(
-    targets: list[RunTarget], tests: list[str], guidance: str, knowledge: str
+    targets: list[RunTarget], tests: list[str], guidance: str, knowledge: str, env: str,
 ) -> dict:
     """Validate + persist every target, insert one run each, then submit the workflow.
 
@@ -150,7 +164,7 @@ async def _launch_group(
     try:
         batch = create_batch(
             [Target(t.agent_id, t.customer_agent_id, t.scenarios) for t in targets],
-            tests, guidance, knowledge,
+            tests, guidance, knowledge, environment=env,
         )
     except LaunchError as e:
         raise _http(e) from e
@@ -181,25 +195,28 @@ async def _launch_group(
             ),
         ) from e
 
-    return {"group_id": group_id, "runs": batch["runs"]}
+    return {"group_id": group_id, "runs": batch["runs"], "environment": env}
 
 
 @router.post("/group")
-async def create_run_group(body: CreateRunGroup) -> dict:
+async def create_run_group(
+    body: CreateRunGroup, env: str = Depends(current_environment),
+) -> dict:
     """Crash-test every selected agent in parallel — one run each, one group over them."""
-    return await _launch_group(body.targets, body.tests, body.guidance, body.knowledge)
+    return await _launch_group(body.targets, body.tests, body.guidance, body.knowledge, env)
 
 
 @router.post("")
-async def create_run(body: CreateRun) -> dict:
+async def create_run(body: CreateRun, env: str = Depends(current_environment)) -> dict:
     """Single-agent run. A batch of one, so both paths share the same execution code."""
     target = RunTarget(
         agent_id=body.agent_id,
         customer_agent_id=body.customer_agent_id,
         scenarios=body.scenarios,
     )
-    result = await _launch_group([target], body.tests, body.guidance, body.knowledge)
-    return {"run_id": result["runs"][0]["run_id"], "group_id": result["group_id"]}
+    result = await _launch_group([target], body.tests, body.guidance, body.knowledge, env)
+    return {"run_id": result["runs"][0]["run_id"], "group_id": result["group_id"],
+            "environment": env}
 
 
 # NOTE: the /group routes must stay above GET /{run_id} — FastAPI matches in declaration
@@ -217,6 +234,7 @@ def get_run_group_status(group_id: int) -> dict:
         "agent_name": r.get("agent_name"),
         "customer_name": r.get("customer_name"),
         "customer_agent_id": r.get("customer_agent_id"),
+        "environment": r.get("environment"),
         "status": r["status"],
         "reliability_score": r["reliability_score"],
         "counts": run_counts(r["id"]),
@@ -228,6 +246,7 @@ def get_run_group_status(group_id: int) -> dict:
     status = "done" if entries and len(finished) == len(entries) else "running"
     return {
         "group_id": group_id,
+        "environment": runs[0].get("environment") if runs else None,
         "status": status,
         "total": len(entries),
         "finished": len(finished),
@@ -270,6 +289,7 @@ def get_run_status(run_id: int) -> dict:
         raise HTTPException(status_code=404, detail=f"run {run_id} not found")
     return {
         "run_id": run_id,
+        "environment": run.get("environment"),
         "status": run["status"],
         "reliability_score": run["reliability_score"],
         "counts": run_counts(run_id),

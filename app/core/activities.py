@@ -65,9 +65,10 @@ log = logging.getLogger(__name__)
 # Agent + suite
 # ---------------------------------------------------------------------------
 @activity.defn
-def load_agent(agent_id: int) -> dict | None:
-    """SYNC ACTIVITY. The agent row as a plain dict, or None if it no longer exists."""
-    agent = get_agent(agent_id)
+def load_agent(agent_id: int, environment: str | None = None) -> dict | None:
+    """SYNC ACTIVITY. The agent as set up in `environment`, as a plain dict, or None if it
+    no longer exists (or is not set up there). No environment = the agent row itself."""
+    agent = get_agent(agent_id, environment)
     return dict(agent) if agent is not None else None
 
 
@@ -157,6 +158,7 @@ def create_test_batch(request: dict) -> dict:
             request.get("knowledge") or "",
             request_id=f"temporal:{activity.info().workflow_run_id}",
             save_suites=False,
+            environment=request.get("environment") or "dev",
         )
     except LaunchError as e:
         raise ApplicationError(e.detail, type="BadRequest", non_retryable=True) from None
@@ -417,7 +419,7 @@ def load_replay_context(conversation_id: int) -> dict | None:
     s = dict(scenario_row)
 
     run = get_run(conv["run_id"])
-    agent_row = get_agent(run["agent_id"]) if run else None
+    agent_row = get_agent(run["agent_id"], run.get("environment") or "dev") if run else None
     if agent_row is None:
         return None
 

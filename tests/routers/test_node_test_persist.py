@@ -38,8 +38,8 @@ def client(monkeypatch):
     monkeypatch.setattr(
         flows_router, "get_agent_flow", lambda flow_id: (FLOW_ROW if flow_id == 1 else None)
     )
-    monkeypatch.setattr(flows_router, "get_customer_agent_by_agent_id", lambda agent_id: None)
-    monkeypatch.setattr(flows_router, "default_customer_agent", lambda agent_id: 99)
+    monkeypatch.setattr(flows_router, "get_customer_agent_by_agent_id", lambda agent_id, env="dev": None)
+    monkeypatch.setattr(flows_router, "default_customer_agent", lambda agent_id, env="dev": 99)
     return TestClient(app)
 
 
@@ -162,11 +162,11 @@ def test_save_missing_node_404s(client):
 def test_save_prefers_existing_customer_agent_over_minting_a_new_one(client, monkeypatch):
     monkeypatch.setattr(
         flows_router, "get_customer_agent_by_agent_id",
-        lambda agent_id: {"id": 7, "agent_id": agent_id},
+        lambda agent_id, env="dev": {"id": 7, "agent_id": agent_id},
     )
     minted = {"called": False}
 
-    def fail_if_called(agent_id):
+    def fail_if_called(agent_id, env="dev"):
         minted["called"] = True
         return 999
 

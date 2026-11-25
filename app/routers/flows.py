@@ -13,10 +13,11 @@ import json as _json
 import re
 
 import yaml
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.config import TEMPORAL_TASK_QUEUE, WORK_CONCURRENCY
+from app.environment import current_environment
 from app.core.flow_graph import (
     BRANCH,
     DEFAULT_MAX_SCENARIOS,
@@ -96,8 +97,29 @@ def _format_hint(filename: str | None, explicit: str | None) -> str | None:
     return None
 
 
+def _flow_env(flow: dict) -> str:
+    """The environment a flow belongs to (flows from before environments are dev)."""
+    return flow.get("environment") or "dev"
+
+
+def _flow_agent(flow: dict) -> dict:
+    """The flow's agent as set up in the flow's environment: 404 for no such agent, 409
+    when it is not set up there (never reached with another environment's settings)."""
+    env = _flow_env(flow)
+    if get_agent(flow["agent_id"]) is None:
+        raise HTTPException(status_code=404, detail=f"agent {flow['agent_id']} not found")
+    agent = get_agent(flow["agent_id"], env)
+    if agent is None:
+        raise HTTPException(
+            status_code=409, detail=f"agent {flow['agent_id']} is not set up in {env} yet"
+        )
+    return dict(agent)
+
+
 @router.post("/agents/{agent_id}/flows")
-async def upload_flow(agent_id: int, body: UploadFlow) -> dict:
+async def upload_flow(
+    agent_id: int, body: UploadFlow, env: str = Depends(current_environment),
+) -> dict:
     """Parse+validate an uploaded flow definition and store it as a new version.
 
     Deterministic extraction (app.core.flow_parser) is tried first, free and instant.
@@ -115,10 +137,10 @@ async def upload_flow(agent_id: int, body: UploadFlow) -> dict:
     flow_id = insert_agent_flow(
         agent_id=agent_id, name=name, source_format=parsed["source_format"],
         raw_source=body.content, nodes=parsed["nodes"], edges=parsed["edges"],
-        extraction_method=parsed["extraction_method"],
+        extraction_method=parsed["extraction_method"], environment=env,
     )
     return {
-        "flow_id": flow_id, "agent_id": agent_id, "name": name,
+        "flow_id": flow_id, "agent_id": agent_id, "name": name, "environment": env,
         "agent_name": parsed["agent_name"], "source_format": parsed["source_format"],
         "extraction_method": parsed["extraction_method"],
         "nodes": parsed["nodes"], "edges": parsed["edges"],
@@ -158,7 +180,7 @@ async def parse_uploaded_flow(
 
 
 @router.get("/agents/{agent_id}/flows")
-def list_flows(agent_id: int) -> dict:
+def list_flows(agent_id: int, env: str = Depends(current_environment)) -> dict:
     if get_agent(agent_id) is None:
         raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
     return {
@@ -167,9 +189,11 @@ def list_flows(agent_id: int) -> dict:
                 "id": f["id"], "agent_id": f["agent_id"], "name": f["name"],
                 "source_format": f["source_format"], "created_at": f["created_at"],
                 "extraction_method": f.get("extraction_method") or "deterministic",
+                "environment": f.get("environment") or env,
             }
-            for f in list_agent_flows(agent_id)
-        ]
+            for f in list_agent_flows(agent_id, env)
+        ],
+        "environment": env,
     }
 
 
@@ -232,7 +256,7 @@ async def generate_script(flow_id: int, node_id: str, body: GenerateNodeScript) 
     }
 
 
-def _resolve_customer_agent_id(agent_id: int) -> int:
+def _resolve_customer_agent_id(agent_id: int, environment: str) -> int:
     """Which customer-agent context a flow-node test for this agent belongs under.
 
     Prefers a genuine existing one (e.g. from inventory.yaml) over minting a new
@@ -240,10 +264,10 @@ def _resolve_customer_agent_id(agent_id: int) -> int:
     which would otherwise fork an agent that already has a real customer context into
     two separate places its test cases live.
     """
-    existing = get_customer_agent_by_agent_id(agent_id)
+    existing = get_customer_agent_by_agent_id(agent_id, environment)
     if existing:
         return existing["id"]
-    return default_customer_agent(agent_id)
+    return default_customer_agent(agent_id, environment)
 
 
 class SaveNodeTest(BaseModel):
@@ -320,7 +344,7 @@ def save_node_test(flow_id: int, node_id: str, body: SaveNodeTest) -> dict:
         test_id = body.test_id
         customer_agent_id = existing["customer_agent_id"]
     else:
-        customer_agent_id = _resolve_customer_agent_id(flow["agent_id"])
+        customer_agent_id = _resolve_customer_agent_id(flow["agent_id"], _flow_env(flow))
         test_id = insert_test_case(
             customer_agent_id, normalized, source="user",
             flow_id=flow_id, node_id=node_id, node_script_json=normalized["node_script_json"],
@@ -366,9 +390,7 @@ async def run_node_test(flow_id: int, node_id: str, test_id: int) -> dict:
             detail=f"test {test_id} not found for flow {flow_id}, node '{node_id}'",
         )
 
-    agent = get_agent(flow["agent_id"])
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"agent {flow['agent_id']} not found")
+    agent = _flow_agent(flow)
 
     # Rebuild the scenario shape from the SAVED row — already normalized/validated at
     # save time, so this is a straight reshape, not a re-derivation.
@@ -388,7 +410,7 @@ async def run_node_test(flow_id: int, node_id: str, test_id: int) -> dict:
     }
 
     run_id, group_id = await _start_single_scenario_run(
-        agent["id"], test_case["customer_agent_id"], scenario
+        agent["id"], test_case["customer_agent_id"], scenario, _flow_env(flow)
     )
     return {
         "run_id": run_id, "group_id": group_id,
@@ -397,15 +419,15 @@ async def run_node_test(flow_id: int, node_id: str, test_id: int) -> dict:
 
 
 async def _start_single_scenario_run(
-    agent_id: int, customer_agent_id: int | None, scenario: dict
+    agent_id: int, customer_agent_id: int | None, scenario: dict, environment: str,
 ) -> tuple[int, int]:
     """Submit ONE scenario through the existing RunGroupWorkflow / AgentTestWorkflow —
     a batch of one, exactly as a node test has always been run. Shared by node tests
     and flow scenarios so both use the identical execution path. Returns
     (run_id, group_id); raises 503 (and marks the run errored) if Temporal is down.
     """
-    group_id = insert_run_group()
-    run_id = insert_run(agent_id, group_id, customer_agent_id)
+    group_id = insert_run_group(environment)
+    run_id = insert_run(agent_id, group_id, customer_agent_id, environment=environment)
 
     try:
         client = await get_client()
@@ -415,6 +437,7 @@ async def _start_single_scenario_run(
                 group_id=group_id,
                 targets=[AgentTestInput(
                     run_id=run_id, agent_id=agent_id, scenarios=[scenario],
+                    environment=environment,
                     # The sole run in this batch — it may use the worker's whole share.
                     work_share=WORK_CONCURRENCY,
                 )],
@@ -774,10 +797,7 @@ def _split_test_data(values: dict | None) -> tuple[dict, dict]:
 
 
 def _agent_for_flow(flow: dict) -> dict:
-    agent = get_agent(flow["agent_id"])
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"agent {flow['agent_id']} not found")
-    return dict(agent)
+    return _flow_agent(flow)
 
 
 def _call_fields(agent: dict) -> list[str]:
@@ -844,7 +864,7 @@ def preview_flow_scenarios(flow_id: int, body: ScenarioPlanRequest | None = None
             # The `user.*` record fields the flow references — test data for scripts.
             "record_fields": _modular_details(flow)["record_fields"],
             # Call variables the flow's agent takes from test data, as `call.<name>`.
-            "call_fields": [CALL_PREFIX + n for n in _call_fields(dict(get_agent(flow["agent_id"]) or {}))],
+            "call_fields": [CALL_PREFIX + n for n in _call_fields(dict(get_agent(flow["agent_id"], _flow_env(flow)) or {}))],
         })
     return response
 
@@ -1072,9 +1092,7 @@ async def run_flow_scenario(flow_id: int, scenario_id: str) -> dict:
     except NodeScriptError as e:
         raise HTTPException(status_code=422, detail={"errors": e.errors}) from e
 
-    agent = get_agent(flow["agent_id"])
-    if agent is None:
-        raise HTTPException(status_code=404, detail=f"agent {flow['agent_id']} not found")
+    agent = _flow_agent(flow)
 
     node_names = {str(n["id"]): str(n.get("name") or n["id"]) for n in graph["nodes"]}
     run_input = path_script_to_scenario(
@@ -1085,9 +1103,9 @@ async def run_flow_scenario(flow_id: int, scenario_id: str) -> dict:
     # save_node_test uses) — attach it to the agent's existing customer context, or
     # create one, so the agent starts showing up in Existing Agent Testing / Existing
     # Test Cases. Merely uploading/planning a flow never does this on its own.
-    customer_agent_id = _resolve_customer_agent_id(agent["id"])
+    customer_agent_id = _resolve_customer_agent_id(agent["id"], _flow_env(flow))
     run_id, group_id = await _start_single_scenario_run(
-        agent["id"], customer_agent_id, run_input
+        agent["id"], customer_agent_id, run_input, _flow_env(flow)
     )
     return {"run_id": run_id, "group_id": group_id, "flow_id": flow_id, "scenario_id": scenario_id}
 
@@ -1195,8 +1213,8 @@ async def _run_interrupt_scenario(flow_id: int, scenario_id: str, row: dict) -> 
     # Same threshold as run_flow_scenario: actually running the scenario attaches (or
     # creates) the agent's customer context, so it starts showing up in Existing Agent
     # Testing / Existing Test Cases.
-    customer_agent_id = _resolve_customer_agent_id(agent["id"])
+    customer_agent_id = _resolve_customer_agent_id(agent["id"], _flow_env(flow))
     run_id, group_id = await _start_single_scenario_run(
-        agent["id"], customer_agent_id, run_input
+        agent["id"], customer_agent_id, run_input, _flow_env(flow)
     )
     return {"run_id": run_id, "group_id": group_id, "flow_id": flow_id, "scenario_id": scenario_id}

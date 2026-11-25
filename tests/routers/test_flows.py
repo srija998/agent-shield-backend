@@ -27,7 +27,7 @@ def client(monkeypatch):
     app.include_router(flows_router.router)
     monkeypatch.setattr(
         flows_router, "get_agent",
-        lambda agent_id: ({"id": agent_id} if agent_id == 1 else None),
+        lambda agent_id, *_: ({"id": agent_id} if agent_id == 1 else None),
     )
     return TestClient(app)
 
@@ -105,7 +105,7 @@ def test_upload_edge_referencing_unknown_node_returns_422(client):
 def test_list_flows(client, monkeypatch):
     monkeypatch.setattr(
         flows_router, "list_agent_flows",
-        lambda agent_id: [
+        lambda agent_id, env="dev": [
             {"id": 1, "agent_id": agent_id, "name": "v1", "source_format": "json", "created_at": "t"},
         ],
     )

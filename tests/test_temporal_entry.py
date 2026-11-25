@@ -130,22 +130,23 @@ SUITE = [{"title": "Interrupt", "user_goal": "Book a slot", "test_type": "suppor
 @pytest.fixture
 def db(monkeypatch):
     calls = {"replace": [], "batch": [], "group": 0, "run": []}
-    monkeypatch.setattr(launch, "get_agent", lambda i: AGENTS.get(i))
-    monkeypatch.setattr(launch, "get_customer_agent", lambda i: {"id": i} if i == 3 else None)
-    monkeypatch.setattr(launch, "default_customer_agent", lambda agent_id: 99)
+    monkeypatch.setattr(launch, "get_agent", lambda i, *_: AGENTS.get(i))
+    monkeypatch.setattr(launch, "get_agent_environment", lambda i, env: {} if i in AGENTS else None)
+    monkeypatch.setattr(launch, "get_customer_agent", lambda i: {"id": i, "agent_id": 7} if i == 3 else None)
+    monkeypatch.setattr(launch, "default_customer_agent", lambda agent_id, *_: 99)
     monkeypatch.setattr(
         launch, "replace_test_cases", lambda combo, cases, sources: calls["replace"].append(combo)
     )
 
-    def insert_run_batch(request_id, targets):
+    def insert_run_batch(request_id, targets, *_):
         calls["batch"].append((request_id, targets))
         return 50, [500 + i for i in range(len(targets))], True
 
-    def insert_run_group():
+    def insert_run_group(*_):
         calls["group"] += 1
         return 60
 
-    def insert_run(agent_id, group_id, ca_id):
+    def insert_run(agent_id, group_id, ca_id, **_):
         calls["run"].append((agent_id, group_id, ca_id))
         return 600
 
@@ -158,7 +159,7 @@ def db(monkeypatch):
 def test_http_path_creates_new_rows_and_saves_suite(db):
     batch = launch.create_batch([launch.Target(7, None, SUITE)], ["support"], "g", "k")
     assert batch["group_id"] == 60
-    assert batch["runs"] == [{"run_id": 600, "agent_id": 7, "customer_agent_id": None}]
+    assert batch["runs"] == [{"run_id": 600, "agent_id": 7, "customer_agent_id": None, "environment": "dev"}]
     inp = batch["agent_inputs"][0]
     assert inp["run_id"] == 600 and inp["selected_types"] == ["support"]
     assert inp["scenarios"][0]["title"] == "Interrupt"
@@ -218,7 +219,7 @@ def test_summary_has_failures_fixes_and_reusable_suite(monkeypatch):
     monkeypatch.setattr(report, "get_conversations_for_run", lambda i: [{"id": 1}, {"id": 2}])
     monkeypatch.setattr(report, "build_conversation_payload", lambda cid: CONVS[cid])
     monkeypatch.setattr(report, "get_scenarios_for_run", lambda i: SCENARIOS)
-    monkeypatch.setattr(report, "get_agent", lambda i: {"id": i, "kind": "custom"})
+    monkeypatch.setattr(report, "get_agent", lambda i, *_: {"id": i, "kind": "custom"})
 
     out = report.result_summary(9)
     assert (out["total"], out["passed"], out["failed"]) == (2, 1, 1)
@@ -253,7 +254,7 @@ async def create_test_batch(request: dict) -> dict:
 
 
 @activity.defn(name="load_agent")
-async def load_agent(agent_id: int) -> dict:
+async def load_agent(agent_id: int, environment: str | None = None) -> dict:
     return {"id": agent_id, "modality": "chat"}
 
 

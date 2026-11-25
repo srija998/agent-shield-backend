@@ -86,7 +86,7 @@ async def test_a_voice_mock_answers_in_text_without_placing_a_call(monkeypatch):
 
 def test_the_fixer_is_told_to_fix_the_system_prompt(monkeypatch):
     monkeypatch.setattr(judge, "get_run", lambda rid: {"id": rid, "agent_id": 7})
-    monkeypatch.setattr(judge, "get_agent", lambda aid: _MOCK)
+    monkeypatch.setattr(judge, "get_agent", lambda aid, *_: _MOCK)
 
     block = judge._agent_block({"id": 1, "run_id": 9})
 

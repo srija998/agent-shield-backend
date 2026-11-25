@@ -134,12 +134,16 @@ def store_calls(agent_id: int, calls: list[dict], source: dict | None = None) ->
     Each call's own record (imported_calls) is created once and reused when the call is
     analysed again; this analysis is a new conversation linked to it.
     """
-    agent = dict(get_agent(agent_id) or {})
     source = source or {}
-    run_id = insert_run(agent_id, source="imported")
+    # The call source belongs to one environment; the calls, their records and the run
+    # are labelled with it.
+    environment = source.get("environment") or "dev"
+    agent = dict(get_agent(agent_id, environment) or get_agent(agent_id) or {})
+    run_id = insert_run(agent_id, source="imported", environment=environment)
     for call in calls:
         call_id = upsert_imported_call(
-            agent_id, call["id"], source.get("id"), json_api.SOURCE_FORMAT, call_facts(call)
+            agent_id, call["id"], source.get("id"), json_api.SOURCE_FORMAT, call_facts(call),
+            environment=environment,
         )
         scenario_id = insert_scenario(run_id, build_scenario(call, agent))
         conv_id = insert_conversation(run_id, scenario_id, call_id)

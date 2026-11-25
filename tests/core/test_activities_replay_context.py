@@ -12,7 +12,7 @@ def _stub_db(monkeypatch, scenario_row: dict) -> None:
     monkeypatch.setattr(activities, "get_conversation", lambda cid: {"id": cid, "run_id": 7, "scenario_id": 3})
     monkeypatch.setattr(activities, "get_scenario", lambda sid: scenario_row)
     monkeypatch.setattr(activities, "get_run", lambda rid: {"id": rid, "agent_id": 11})
-    monkeypatch.setattr(activities, "get_agent", lambda aid: {"id": aid, "modality": "chat"})
+    monkeypatch.setattr(activities, "get_agent", lambda aid, *_: {"id": aid, "modality": "chat"})
 
 
 def _row(**overrides) -> dict:

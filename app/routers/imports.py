@@ -23,8 +23,10 @@ import json
 import logging
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+
+from app.environment import current_environment
 
 from app.config import (
     AGENT_KNOWLEDGE_MAX_CHARS,
@@ -48,12 +50,14 @@ from app.core.redact import RedactionUnavailable, redact_call
 from app.db import (
     delete_call_source,
     get_agent,
+    get_agent_environment,
     get_agent_by_name_and_kind,
     get_call_source_for_agent,
     imported_call_history,
     insert_agent,
     insert_agent_flow,
     list_call_sources,
+    set_agent_environment,
     set_agent_knowledge,
     update_run,
     upsert_call_source,
@@ -144,6 +148,7 @@ def _public(row: dict | None) -> dict | None:
         "has_token": bool(token),
         "token_hint": token[-4:] if len(token) >= 12 else "",
         "updated_at": r["updated_at"],
+        "environment": r.get("environment") or "dev",
     }
 
 
@@ -179,11 +184,12 @@ def _clean_connection(
     }
 
 
-def _saved(agent_id: int | None) -> tuple[str | None, dict]:
-    """The agent's saved token and extra headers (fallbacks for omitted values)."""
+def _saved(agent_id: int | None, env: str) -> tuple[str | None, dict]:
+    """The agent's saved token and extra headers in `env` (fallbacks for omitted values).
+    Never another environment's: a QA source must not quietly reuse dev's token."""
     if agent_id is None:
         return None, {}
-    row = get_call_source_for_agent(agent_id)
+    row = get_call_source_for_agent(agent_id, env)
     if not row:
         return None, {}
     r = source_from_row(row)
@@ -203,7 +209,7 @@ def _paths(obj, limit: int = 200) -> list[str]:
 
 
 @router.post("/call-sources/detect")
-async def detect_format(body: DetectIn) -> dict:
+async def detect_format(body: DetectIn, env: str = Depends(current_environment)) -> dict:
     """Learn a platform's call-log layout from its own data, and preview the result.
 
     Fetches the call list (and one call, unless an example call was pasted), works out
@@ -212,7 +218,7 @@ async def detect_format(body: DetectIn) -> dict:
     """
     agent = _agent_or_404(body.agent_id) if body.agent_id is not None else {}
     try:
-        conn = _clean_connection(body, *_saved(body.agent_id))
+        conn = _clean_connection(body, *_saved(body.agent_id, env))
         if not conn["token"]:
             raise CallSourceError("a token is required", 400)
         warnings: list[str] = []
@@ -297,30 +303,38 @@ async def detect_format(body: DetectIn) -> dict:
 
 
 @router.get("/call-sources")
-def all_sources() -> dict:
-    """Every connected call source, newest first — the 'existing agents' list."""
+def all_sources(env: str = Depends(current_environment)) -> dict:
+    """Every call source connected in this environment, newest first — the 'existing
+    agents' list."""
     return {"call_sources": [
         {**_public(r), "agent_name": r["agent_name"], "call_log_only": r["agent_kind"] == CALL_LOG_KIND}
-        for r in list_call_sources()
-    ]}
+        for r in list_call_sources(env)
+    ], "environment": env}
 
 
 @router.post("/call-sources/agents")
-async def create_agent_with_source(body: NewCallAgent) -> dict:
+async def create_agent_with_source(
+    body: NewCallAgent, env: str = Depends(current_environment),
+) -> dict:
     """Add a new agent and connect its call log in one step.
 
     The connection (with the confirmed mapping) and the flow are checked BEFORE anything
     is saved, so a wrong URL, token or mapping never leaves an orphan agent behind. The
     agent is kind=call_log: no endpoint and no customer link, so it stays out of the
     crash-test pickers.
+
+    The call source, docs and flow belong to this environment. A call-log agent of the
+    same name that has no call source in this environment yet is reused (so Maya's dev and
+    QA call logs are one agent); one that already has a source here is a conflict.
     """
     name = " ".join(body.agent_name.split())
     if not name:
         raise HTTPException(status_code=400, detail="give the agent a name")
-    if get_agent_by_name_and_kind(name, CALL_LOG_KIND):
+    existing = get_agent_by_name_and_kind(name, CALL_LOG_KIND)
+    if existing and get_call_source_for_agent(existing["id"], env):
         raise HTTPException(
             status_code=409,
-            detail=f"an agent named '{name}' already exists — open it from Existing agents' calls",
+            detail=f"an agent named '{name}' already exists in {env} — open it from Existing agents' calls",
         )
     if body.modality not in ("chat", "voice"):
         raise HTTPException(status_code=400, detail="modality must be chat or voice")
@@ -339,32 +353,43 @@ async def create_agent_with_source(body: NewCallAgent) -> dict:
         await parse_uploaded_flow(body.flow.text, body.flow.name) if body.flow else None
     )
 
-    agent_id = insert_agent(
-        name=name,
-        kind=CALL_LOG_KIND,
-        endpoint_url="",
-        response_path="reply",
-        request_template=DEFAULT_REQUEST_TEMPLATE,
-        description=body.description.strip() or None,
-        modality=body.modality,
-    )
+    if existing:
+        agent_id = existing["id"]
+        if get_agent_environment(agent_id, env) is None:
+            set_agent_environment(agent_id, env, {
+                "endpoint_url": "", "response_path": "reply",
+                "request_template": DEFAULT_REQUEST_TEMPLATE,
+            })
+    else:
+        agent_id = insert_agent(
+            name=name,
+            kind=CALL_LOG_KIND,
+            endpoint_url="",
+            response_path="reply",
+            request_template=DEFAULT_REQUEST_TEMPLATE,
+            description=body.description.strip() or None,
+            modality=body.modality,
+            environment=env,
+        )
     row = upsert_call_source(
         agent_id, body.source.name.strip() or conn["host"], conn["base_url"], conn["token"],
         conn["list_path"], conn["call_path"], body.source.mapping, conn["headers"],
+        environment=env,
     )
     if docs:
         text = "\n\n".join(f"### {d.name}\n{d.text.strip()}" for d in docs)
-        set_agent_knowledge(agent_id, text[:AGENT_KNOWLEDGE_MAX_CHARS], ", ".join(d.name for d in docs))
+        set_agent_knowledge(agent_id, text[:AGENT_KNOWLEDGE_MAX_CHARS], ", ".join(d.name for d in docs), env)
     flow_name = None
     if parsed_flow:
         flow_name = body.flow.name or parsed_flow["agent_name"]
         insert_agent_flow(
             agent_id=agent_id, name=flow_name, source_format=parsed_flow["source_format"],
             raw_source=body.flow.text, nodes=parsed_flow["nodes"], edges=parsed_flow["edges"],
-            extraction_method=parsed_flow["extraction_method"],
+            extraction_method=parsed_flow["extraction_method"], environment=env,
         )
     return {
         "agent_id": agent_id,
+        "environment": env,
         "call_source": _public(row),
         "docs": [d.name for d in docs],
         "flow": {"name": flow_name, "steps": len(parsed_flow["nodes"])} if parsed_flow else None,
@@ -372,17 +397,20 @@ async def create_agent_with_source(body: NewCallAgent) -> dict:
 
 
 @router.get("/agents/{agent_id}/call-source")
-def get_source(agent_id: int) -> dict:
+def get_source(agent_id: int, env: str = Depends(current_environment)) -> dict:
     _agent_or_404(agent_id)
-    return {"call_source": _public(get_call_source_for_agent(agent_id))}
+    return {"call_source": _public(get_call_source_for_agent(agent_id, env)), "environment": env}
 
 
 @router.put("/agents/{agent_id}/call-source")
-async def save_source(agent_id: int, body: CallSourceIn) -> dict:
-    """Save the connection + confirmed mapping — only after reading the list with it works."""
+async def save_source(
+    agent_id: int, body: CallSourceIn, env: str = Depends(current_environment),
+) -> dict:
+    """Save the connection + confirmed mapping — only after reading the list with it works.
+    It is this environment's call source (e.g. Maya QA's call log)."""
     _agent_or_404(agent_id)
     try:
-        conn = _clean_connection(body, *_saved(agent_id))
+        conn = _clean_connection(body, *_saved(agent_id, env))
         if not conn["token"]:
             raise CallSourceError("a token is required", 400)
         await _check_source(conn, body.mapping)
@@ -391,22 +419,25 @@ async def save_source(agent_id: int, body: CallSourceIn) -> dict:
     row = upsert_call_source(
         agent_id, body.name.strip() or conn["host"], conn["base_url"], conn["new_token"],
         conn["list_path"], conn["call_path"], body.mapping, conn["headers"],
+        environment=env,
     )
     return {"call_source": _public(row)}
 
 
 @router.delete("/agents/{agent_id}/call-source")
-def remove_source(agent_id: int) -> dict:
+def remove_source(agent_id: int, env: str = Depends(current_environment)) -> dict:
     _agent_or_404(agent_id)
-    return {"deleted": delete_call_source(agent_id)}
+    return {"deleted": delete_call_source(agent_id, env), "environment": env}
 
 
 @router.post("/agents/{agent_id}/call-source/test")
-async def test_source(agent_id: int, body: CallSourceIn) -> dict:
+async def test_source(
+    agent_id: int, body: CallSourceIn, env: str = Depends(current_environment),
+) -> dict:
     """Try these connection details + mapping (saved token as fallback) without saving."""
     _agent_or_404(agent_id)
     try:
-        conn = _clean_connection(body, *_saved(agent_id))
+        conn = _clean_connection(body, *_saved(agent_id, env))
         if not conn["token"]:
             raise CallSourceError("a token is required", 400)
         seen = await _check_source(conn, body.mapping)
@@ -416,11 +447,13 @@ async def test_source(agent_id: int, body: CallSourceIn) -> dict:
 
 
 @router.get("/agents/{agent_id}/call-source/calls")
-async def list_source_calls(agent_id: int, limit: int = CALL_SOURCE_LIST_LIMIT) -> dict:
+async def list_source_calls(
+    agent_id: int, limit: int = CALL_SOURCE_LIST_LIMIT, env: str = Depends(current_environment),
+) -> dict:
     _agent_or_404(agent_id)
-    source = get_call_source_for_agent(agent_id)
+    source = get_call_source_for_agent(agent_id, env)
     if source is None:
-        raise HTTPException(status_code=404, detail="this agent has no call source yet")
+        raise HTTPException(status_code=404, detail=f"this agent has no call source in {env} yet")
     limit = max(1, min(limit, 200))
     try:
         calls = await json_api.list_calls(source_from_row(source), limit)
@@ -428,22 +461,24 @@ async def list_source_calls(agent_id: int, limit: int = CALL_SOURCE_LIST_LIMIT) 
         raise _http(e) from e
     # Mark calls already analysed for this agent: how often, the latest verdict, and the
     # run whose saved report holds it (opened from the list without judging again).
-    history = imported_call_history(agent_id, [c["id"] for c in calls])
+    history = imported_call_history(agent_id, [c["id"] for c in calls], env)
     for c in calls:
         h = history.get(c["id"]) or {}
         c["times_analysed"] = h.get("times_analysed") or 0
         c["last_verdict"] = h.get("last_verdict")
         c["last_severity"] = h.get("last_severity")
         c["last_run_id"] = h.get("last_run_id")
-    return {"calls": calls}
+    return {"calls": calls, "environment": env}
 
 
 @router.post("/imports")
-async def import_and_analyse(body: ImportCalls) -> dict:
+async def import_and_analyse(body: ImportCalls, env: str = Depends(current_environment)) -> dict:
     agent = _agent_or_404(body.agent_id)
-    source = get_call_source_for_agent(body.agent_id)
+    source = get_call_source_for_agent(body.agent_id, env)
     if source is None:
-        raise HTTPException(status_code=400, detail="connect a call source for this agent first")
+        raise HTTPException(
+            status_code=400, detail=f"connect a call source for this agent in {env} first"
+        )
 
     call_ids = list(dict.fromkeys(c.strip() for c in body.call_ids if c and c.strip()))
     if not call_ids:
@@ -482,4 +517,4 @@ async def import_and_analyse(body: ImportCalls) -> dict:
                 "temporal server start-dev"
             ),
         ) from e
-    return {"run_id": run_id, "calls": len(call_ids)}
+    return {"run_id": run_id, "calls": len(call_ids), "environment": env}

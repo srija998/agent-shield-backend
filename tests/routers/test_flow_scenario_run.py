@@ -75,18 +75,18 @@ def rec(monkeypatch):
         r.calls.append(("get_client",))
         return _Client()
 
-    def insert_run_group():
+    def insert_run_group(environment="dev"):
         r.calls.append(("insert_run_group",))
         return 501
 
-    def insert_run(agent_id, group_id, customer_agent_id):
+    def insert_run(agent_id, group_id, customer_agent_id, environment="dev"):
         r.calls.append(("insert_run", agent_id, group_id, customer_agent_id))
         return 901
 
     monkeypatch.setattr(flows_router, "get_agent_flow", lambda fid: FLOWS.get(fid))
     monkeypatch.setattr(flows_router, "get_flow_scenario", lambda fid, key: saved.get((fid, key)))
-    monkeypatch.setattr(flows_router, "get_agent", lambda aid: {"id": aid, "name": "Maya", "modality": "voice"})
-    monkeypatch.setattr(flows_router, "get_customer_agent_by_agent_id", lambda aid: {"id": 1027})
+    monkeypatch.setattr(flows_router, "get_agent", lambda aid, *_: {"id": aid, "name": "Maya", "modality": "voice"})
+    monkeypatch.setattr(flows_router, "get_customer_agent_by_agent_id", lambda aid, env="dev": {"id": 1027})
     monkeypatch.setattr(flows_router, "get_client", get_client)
     monkeypatch.setattr(flows_router, "insert_run_group", insert_run_group)
     monkeypatch.setattr(flows_router, "insert_run", insert_run)
@@ -153,8 +153,8 @@ def test_agent_without_a_customer_context_gets_one_created_on_run(client, rec, m
     """Actually running a flow scenario is a meaningful action (same threshold
     save_node_test uses): an agent with no customer context yet gets one created, so it
     starts showing up in Existing Agent Testing / Existing Test Cases."""
-    monkeypatch.setattr(flows_router, "get_customer_agent_by_agent_id", lambda aid: None)
-    monkeypatch.setattr(flows_router, "default_customer_agent", lambda aid: 4242)
+    monkeypatch.setattr(flows_router, "get_customer_agent_by_agent_id", lambda aid, env="dev": None)
+    monkeypatch.setattr(flows_router, "default_customer_agent", lambda aid, env="dev": 4242)
     assert _run(client).status_code == 200
     assert ("insert_run", 83, 501, 4242) in rec.calls
 

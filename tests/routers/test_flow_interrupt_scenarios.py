@@ -171,7 +171,7 @@ def client(monkeypatch, table, forbidden):
     app = FastAPI()
     app.include_router(R.router)
     monkeypatch.setattr(R, "get_agent_flow", lambda fid: FLOWS.get(fid))
-    monkeypatch.setattr(R, "get_agent", lambda aid: dict(MAYA_AGENT, id=aid))
+    monkeypatch.setattr(R, "get_agent", lambda aid, *_: dict(MAYA_AGENT, id=aid))
     return TestClient(app)
 
 

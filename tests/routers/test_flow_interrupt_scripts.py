@@ -110,7 +110,7 @@ def client(monkeypatch, table, llm):
     for name in ("insert_test_case", "update_test_case", "insert_run", "insert_run_group", "update_run", "get_client"):
         monkeypatch.setattr(R, name, boom)
     monkeypatch.setattr(R, "get_agent_flow", lambda fid: FLOWS.get(fid))
-    monkeypatch.setattr(R, "get_agent", lambda aid: dict(MAYA_AGENT, id=aid))
+    monkeypatch.setattr(R, "get_agent", lambda aid, *_: dict(MAYA_AGENT, id=aid))
     app = FastAPI()
     app.include_router(R.router)
     return TestClient(app)

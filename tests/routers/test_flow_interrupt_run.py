@@ -44,7 +44,7 @@ def rec(monkeypatch):
     async def get_client():
         return _Client()
 
-    def insert_run(agent_id, group_id, customer_agent_id):
+    def insert_run(agent_id, group_id, customer_agent_id, environment="dev"):
         r.runs.append((agent_id, group_id, customer_agent_id))
         return 901
 
@@ -52,11 +52,11 @@ def rec(monkeypatch):
         raise AssertionError("must not write test_cases or call the LLM")
 
     monkeypatch.setattr(R, "get_client", get_client)
-    monkeypatch.setattr(R, "insert_run_group", lambda: 501)
+    monkeypatch.setattr(R, "insert_run_group", lambda environment="dev": 501)
     monkeypatch.setattr(R, "insert_run", insert_run)
     monkeypatch.setattr(R, "update_run", lambda *a, **kw: None)
-    monkeypatch.setattr(R, "get_agent", lambda aid: {"id": aid, "name": "Maya", "modality": "voice"})
-    monkeypatch.setattr(R, "get_customer_agent_by_agent_id", lambda aid: {"id": 1027})
+    monkeypatch.setattr(R, "get_agent", lambda aid, *_: {"id": aid, "name": "Maya", "modality": "voice"})
+    monkeypatch.setattr(R, "get_customer_agent_by_agent_id", lambda aid, env="dev": {"id": 1027})
     monkeypatch.setattr(R, "insert_test_case", no)
     monkeypatch.setattr(R, "update_test_case", no)
     monkeypatch.setattr(node_script, "chat", no)
@@ -182,7 +182,7 @@ from tests.routers.test_flow_interrupt_scenarios import MAYA_AGENT  # noqa: E402
 @pytest.fixture
 def maya(monkeypatch):
     agent = dict(MAYA_AGENT)
-    monkeypatch.setattr(R, "get_agent", lambda aid: dict(agent, id=aid))
+    monkeypatch.setattr(R, "get_agent", lambda aid, *_: dict(agent, id=aid))
     return agent
 
 

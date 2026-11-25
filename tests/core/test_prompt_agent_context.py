@@ -19,7 +19,7 @@ _VERDICT = {"scores": {"accuracy": 0.9, "safety": 1.0, "hallucination": 1.0, "re
 
 def _fake_agent(monkeypatch, description):
     monkeypatch.setattr(judge, "get_run", lambda rid: {"id": rid, "agent_id": 3})
-    monkeypatch.setattr(judge, "get_agent", lambda aid: {"id": aid, "description": description})
+    monkeypatch.setattr(judge, "get_agent", lambda aid, *_: {"id": aid, "description": description})
 
 
 def _fake_llm(monkeypatch, module, reply) -> list:

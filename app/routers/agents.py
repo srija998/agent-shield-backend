@@ -1,14 +1,25 @@
-"""/agents API — list the seeded sample agent + register your own (black-box) agent."""
-from fastapi import APIRouter, HTTPException
+"""/agents API — list the seeded sample agent + register your own (black-box) agent.
+
+Everything here is in the request's environment (X-AgentShield-Env, app.environment):
+an agent's URL, auth, protocol and knowledge are stored per environment, and
+/agents/{id}/environments/... sets an agent up in another one.
+"""
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.core.adapter import AGENT_ERROR_SENTINEL, DEFAULT_REQUEST_TEMPLATE
 from app.core.mock_agent import MOCK_KIND
+from app.environment import current_environment, path_environment
 from app.db import (
+    EnvironmentCopyError,
+    copy_agent_environment,
     get_agent,
     get_agent_by_name_and_endpoint,
+    get_agent_environment,
     insert_agent,
+    list_agent_environments,
     list_agents,
+    set_agent_environment,
     set_agent_knowledge,
     update_agent_connection,
     update_agent_description,
@@ -49,6 +60,26 @@ class RegisterAgent(BaseModel):
     system_prompt: str | None = None
 
 
+class EnvironmentConnection(BaseModel):
+    """How to reach the agent in one environment. Only the fields sent are changed."""
+    endpoint_url: str | None = None
+    auth_header: str | None = None
+    request_template: str | None = None
+    response_path: str | None = None
+    voice_protocol: str | None = None
+    http_method: str | None = None
+    query_param_map: str | None = None
+    protocol_config: str | None = None
+    system_prompt: str | None = None
+
+
+class CopyEnvironment(BaseModel):
+    """The target environment's own address and auth. Everything else (request format,
+    protocol, knowledge, flows, test cases) is copied from the source environment."""
+    endpoint_url: str = ""
+    auth_header: str | None = None
+
+
 class AgentKnowledge(BaseModel):
     """The agent's docs, read as text in the browser on the Connect step."""
     text: str
@@ -71,24 +102,119 @@ def _row_to_dict(row) -> dict:
         "system_prompt": r.get("system_prompt"),
         "knowledge_name": r.get("knowledge_name"),
         "knowledge_chars": len(r.get("knowledge") or ""),
+        "environment": r.get("environment"),
+        "environment_configured": r.get("environment_configured", True),
     }
 
 
+def _env_to_dict(row) -> dict:
+    """One environment's setup as the UI may see it: no auth header value."""
+    r = dict(row)
+    return {
+        "environment": r["environment"],
+        "endpoint_url": r["endpoint_url"],
+        "response_path": r["response_path"],
+        "http_method": r["http_method"],
+        "voice_protocol": r["voice_protocol"],
+        "has_auth_header": bool(r.get("auth_header")),
+        "knowledge_name": r.get("knowledge_name"),
+        "knowledge_chars": len(r.get("knowledge") or ""),
+        "updated_at": r["updated_at"],
+    }
+
+
+def agent_in_env_or_error(agent_id: int, env: str) -> dict:
+    """The agent as set up in `env`: 404 for no such agent, 409 when it exists but is not
+    set up in this environment (never falls back to another environment)."""
+    if get_agent(agent_id) is None:
+        raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
+    a = get_agent(agent_id, env)
+    if a is None:
+        raise HTTPException(
+            status_code=409, detail=f"agent {agent_id} is not set up in {env} yet"
+        )
+    return a
+
+
 @router.get("")
-def get_agents() -> dict:
-    return {"agents": [_row_to_dict(a) for a in list_agents()]}
+def get_agents(env: str = Depends(current_environment)) -> dict:
+    """Every agent as seen in this environment (`environment_configured` false for an
+    agent that isn't set up here yet — it has no connection in this environment)."""
+    return {"agents": [_row_to_dict(a) for a in list_agents(env)], "environment": env}
 
 
 @router.get("/{agent_id}")
-def get_one(agent_id: int) -> dict:
-    a = get_agent(agent_id)
-    if a is None:
+def get_one(agent_id: int, env: str = Depends(current_environment)) -> dict:
+    if get_agent(agent_id) is None:
         raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
+    a = get_agent(agent_id, env)
+    if a is None:
+        # Not set up here: the agent itself, flagged, with no connection.
+        a = {**dict(get_agent(agent_id)), "environment": env, "environment_configured": False,
+             "endpoint_url": None, "response_path": None, "knowledge": None, "knowledge_name": None}
     return _row_to_dict(a)
 
 
+@router.get("/{agent_id}/environments")
+def get_environments(agent_id: int) -> dict:
+    """Which environments this agent is set up in."""
+    if get_agent(agent_id) is None:
+        raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
+    return {"agent_id": agent_id,
+            "environments": [_env_to_dict(r) for r in list_agent_environments(agent_id)]}
+
+
+@router.put("/{agent_id}/environments/{environment}")
+def put_environment(agent_id: int, environment: str, body: EnvironmentConnection) -> dict:
+    """Set the agent up in an environment (or change that environment's connection)."""
+    env = path_environment(environment)
+    a = get_agent(agent_id)
+    if a is None:
+        raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
+    settings = body.model_dump(exclude_unset=True)
+    is_mock = a["kind"] == MOCK_KIND
+    if get_agent_environment(agent_id, env) is None and not is_mock and not (settings.get("endpoint_url") or "").strip():
+        raise HTTPException(status_code=422, detail=f"endpoint_url is required to set the agent up in {env}")
+    if settings.get("protocol_config"):
+        from app.core.voice_native_ws import protocol_config
+
+        try:
+            protocol_config({"protocol_config": settings["protocol_config"]})
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    if settings.get("endpoint_url") is not None:
+        settings["endpoint_url"] = settings["endpoint_url"].strip()
+    if get_agent_environment(agent_id, env) is None:
+        settings.setdefault("request_template", DEFAULT_REQUEST_TEMPLATE)
+        settings.setdefault("response_path", "reply")
+    return _env_to_dict(set_agent_environment(agent_id, env, settings))
+
+
+@router.post("/{agent_id}/environments/{environment}/copy-from/{source}")
+def copy_environment(agent_id: int, environment: str, source: str, body: CopyEnvironment) -> dict:
+    """Set the agent up in `environment` by copying its `source` setup (request format,
+    protocol, knowledge, flows and every customer context's test cases), with the target's
+    own endpoint and auth. Its call source is not copied — set that up separately."""
+    target = path_environment(environment)
+    src = path_environment(source)
+    if target == src:
+        raise HTTPException(status_code=400, detail="pick two different environments")
+    a = get_agent(agent_id)
+    if a is None:
+        raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
+    if a["kind"] != MOCK_KIND and not body.endpoint_url.strip():
+        raise HTTPException(
+            status_code=422, detail=f"give the agent's {target} endpoint_url (it is not copied)"
+        )
+    connection = {"endpoint_url": body.endpoint_url.strip(), "auth_header": body.auth_header}
+    try:
+        return copy_agent_environment(agent_id, src, target, connection)
+    except EnvironmentCopyError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+
+
 @router.post("")
-def register(body: RegisterAgent) -> dict:
+def register(body: RegisterAgent, env: str = Depends(current_environment)) -> dict:
     """Register a custom (black-box) agent. Faults won't be injected; trace = whatever it returns.
 
     Re-registering the same name+endpoint returns the existing agent instead of inserting a
@@ -112,7 +238,7 @@ def register(body: RegisterAgent) -> dict:
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e))
 
-    existing = get_agent_by_name_and_endpoint(body.name, body.endpoint_url)
+    existing = get_agent_by_name_and_endpoint(body.name, body.endpoint_url, env)
     if existing:
         update_agent_connection(
             existing["id"],
@@ -126,6 +252,7 @@ def register(body: RegisterAgent) -> dict:
             reports_flow_signals=body.reports_flow_signals,
             protocol_config=body.protocol_config,
             system_prompt=body.system_prompt,
+            environment=env,
         )
         if body.description:
             update_agent_description(existing["id"], body.description)
@@ -146,12 +273,13 @@ def register(body: RegisterAgent) -> dict:
         reports_flow_signals=body.reports_flow_signals,
         protocol_config=body.protocol_config,
         system_prompt=body.system_prompt,
+        environment=env,
     )
     return {"agent_id": agent_id}
 
 
 @router.post("/{agent_id}/probe")
-async def probe(agent_id: int) -> dict:
+async def probe(agent_id: int, env: str = Depends(current_environment)) -> dict:
     """Real connectivity check: send one trivial message through the agent's actual
     transport and report back.
 
@@ -164,9 +292,7 @@ async def probe(agent_id: int) -> dict:
     actually accepts. A one-off session_key is used and always closed, so a
     persistent-session protocol (native_ws) never leaks a live call past this probe.
     """
-    a = get_agent(agent_id)
-    if a is None:
-        raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
+    a = agent_in_env_or_error(agent_id, env)
 
     message = "Connectivity test from AgentShield. Please reply 'ok'."
     if (a.get("modality") or "chat") == "voice":
@@ -193,28 +319,28 @@ async def probe(agent_id: int) -> dict:
 
 
 @router.post("/{agent_id}/discover")
-async def discover(agent_id: int) -> dict:
+async def discover(agent_id: int, env: str = Depends(current_environment)) -> dict:
     """Auto-discover what the agent does by probing it; save + return the inferred description.
 
     Used when the user uploads no docs and gives no description — AgentShield figures it out.
     """
     from app.core.discover import discover_agent
 
-    a = get_agent(agent_id)
-    if a is None:
-        raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
+    a = agent_in_env_or_error(agent_id, env)
     description = await discover_agent(a)
     update_agent_description(agent_id, description)
     return {"description": description}
 
 
 @router.post("/{agent_id}/knowledge")
-def save_knowledge(agent_id: int, body: AgentKnowledge) -> dict:
+def save_knowledge(
+    agent_id: int, body: AgentKnowledge, env: str = Depends(current_environment),
+) -> dict:
     """Attach the agent's docs, so every later run for it generates grounded test cases.
 
     Takes the text the browser already read from the file — no server-side file parsing.
     """
-    if get_agent(agent_id) is None:
-        raise HTTPException(status_code=404, detail=f"agent {agent_id} not found")
-    set_agent_knowledge(agent_id, body.text, body.name)
-    return {"agent_id": agent_id, "knowledge_name": body.name, "chars": len(body.text)}
+    agent_in_env_or_error(agent_id, env)
+    set_agent_knowledge(agent_id, body.text, body.name, env)
+    return {"agent_id": agent_id, "knowledge_name": body.name, "chars": len(body.text),
+            "environment": env}

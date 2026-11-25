@@ -13,11 +13,13 @@ module never has to import the workflow classes (which would be a circular impor
 """
 from dataclasses import dataclass
 
-from app.config import AGENT_CONCURRENCY, WORK_CONCURRENCY
+from app.config import AGENT_CONCURRENCY, DEFAULT_ENVIRONMENT, WORK_CONCURRENCY
 from app.core.scenarios import normalize_scenarios
+from app.environment import check_environment
 from app.db import (
     default_customer_agent,
     get_agent,
+    get_agent_environment,
     get_customer_agent,
     insert_run,
     insert_run_batch,
@@ -55,20 +57,44 @@ def normalize_reviewed(scenarios: list[dict]) -> tuple[list[dict], list[str]]:
     return reviewed, sources
 
 
+def customer_agent_in(customer_agent_id: int, agent_id: int | None, environment: str) -> dict:
+    """The customer-agent context, checked to belong to this environment (and agent)."""
+    combo = get_customer_agent(customer_agent_id)
+    if combo is None:
+        raise LaunchError(404, f"customer-agent {customer_agent_id} not found")
+    if (combo.get("environment") or DEFAULT_ENVIRONMENT) != environment:
+        raise LaunchError(
+            400, f"customer-agent {customer_agent_id} belongs to {combo.get('environment')}, not {environment}"
+        )
+    if agent_id is not None and combo["agent_id"] != agent_id:
+        raise LaunchError(400, f"customer-agent {customer_agent_id} is not for agent {agent_id}")
+    return combo
+
+
+def agent_in(agent_id: int, environment: str) -> dict:
+    """The agent as set up in `environment`: 404 if there is no such agent, 409 if it is
+    not set up in that environment (never falls back to another environment)."""
+    if get_agent(agent_id) is None:
+        raise LaunchError(404, f"agent {agent_id} not found")
+    if get_agent_environment(agent_id, environment) is None:
+        raise LaunchError(409, f"agent {agent_id} is not set up in {environment} yet")
+    return dict(get_agent(agent_id, environment))
+
+
 def save_reviewed(agent_id: int, customer_agent_id: int | None,
-                  reviewed: list[dict], sources: list[str]) -> int:
+                  reviewed: list[dict], sources: list[str],
+                  environment: str = DEFAULT_ENVIRONMENT) -> int:
     """Store the suite against its customer-agent combination; returns that combination id.
 
     Replaces the stored suite rather than appending, so saving the same suite twice is
     harmless (which a retried activity relies on).
     """
     if customer_agent_id is not None:
-        if get_customer_agent(customer_agent_id) is None:
-            raise LaunchError(404, f"customer-agent {customer_agent_id} not found")
+        customer_agent_in(customer_agent_id, agent_id, environment)
         combo_id = customer_agent_id
     else:
         # Agent connected ad-hoc, with no customer chosen.
-        combo_id = default_customer_agent(agent_id)
+        combo_id = default_customer_agent(agent_id, environment)
     replace_test_cases(combo_id, reviewed, sources)
     return combo_id
 
@@ -85,15 +111,18 @@ def work_share(agent_count: int) -> int:
     return max(1, WORK_CONCURRENCY // concurrent_children)
 
 
-def _validate(targets: list[Target]) -> list[tuple[Target, list[dict], list[str]]]:
+def _validate(
+    targets: list[Target], environment: str,
+) -> list[tuple[Target, list[dict], list[str]]]:
     """Check every target before anything is written, so a bad one rejects the whole
     request instead of leaving half a batch running."""
     if not targets:
         raise LaunchError(400, "no agents were selected")
     prepared = []
     for t in targets:
-        if get_agent(t.agent_id) is None:
-            raise LaunchError(404, f"agent {t.agent_id} not found")
+        agent_in(t.agent_id, environment)
+        if t.customer_agent_id is not None:
+            customer_agent_in(t.customer_agent_id, t.agent_id, environment)
         reviewed, sources = normalize_reviewed(t.scenarios or [])
         if t.scenarios and not reviewed:
             raise LaunchError(
@@ -110,6 +139,7 @@ def create_batch(
     knowledge: str,
     request_id: str | None = None,
     save_suites: bool = True,
+    environment: str = DEFAULT_ENVIRONMENT,
 ) -> dict:
     """Validate, save the reviewed suites, and create the group and its runs.
 
@@ -127,22 +157,32 @@ def create_batch(
     `save_suites=False` skips saving reviewed suites into the agent's test-case library.
     Saving REPLACES that whole library, which suits the dashboard's review screen but not
     a caller that just wants to run a suite (the run keeps its own frozen copy either way).
+
+    Every run is made in `environment`: the agent is reached with that environment's
+    settings, suites are saved to that environment's contexts, and the runs are labelled.
     """
-    prepared = _validate(targets)
+    try:
+        environment = check_environment(environment)
+    except ValueError as e:
+        raise LaunchError(400, str(e)) from e
+    prepared = _validate(targets, environment)
     share = work_share(len(prepared))
 
     # Persist exactly what is about to run, against its customer-agent combination.
     for t, reviewed, sources in prepared:
         if reviewed and save_suites:
-            save_reviewed(t.agent_id, t.customer_agent_id, reviewed, sources)
+            save_reviewed(t.agent_id, t.customer_agent_id, reviewed, sources, environment)
 
     if request_id:
         group_id, run_ids, _ = insert_run_batch(
-            request_id, [(t.agent_id, t.customer_agent_id) for t, _, _ in prepared]
+            request_id, [(t.agent_id, t.customer_agent_id) for t, _, _ in prepared], environment
         )
     else:
-        group_id = insert_run_group()
-        run_ids = [insert_run(t.agent_id, group_id, t.customer_agent_id) for t, _, _ in prepared]
+        group_id = insert_run_group(environment)
+        run_ids = [
+            insert_run(t.agent_id, group_id, t.customer_agent_id, environment=environment)
+            for t, _, _ in prepared
+        ]
 
     runs, agent_inputs = [], []
     for (t, reviewed, _), run_id in zip(prepared, run_ids):
@@ -150,6 +190,7 @@ def create_batch(
             "run_id": run_id,
             "agent_id": t.agent_id,
             "customer_agent_id": t.customer_agent_id,
+            "environment": environment,
         })
         agent_inputs.append({
             "run_id": run_id,
@@ -159,9 +200,11 @@ def create_batch(
             "knowledge": knowledge,
             "scenarios": reviewed or None,
             "work_share": share,
+            "environment": environment,
         })
     return {
         "group_id": group_id,
+        "environment": environment,
         "runs": runs,
         "agent_inputs": agent_inputs,
         # The configured limit is passed in rather than read inside the workflow: a

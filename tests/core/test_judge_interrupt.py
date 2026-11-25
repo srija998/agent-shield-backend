@@ -45,7 +45,7 @@ class _Judge:
         monkeypatch.setattr(judge, "get_scenario", lambda sid: row)
         monkeypatch.setattr(judge, "get_messages", lambda cid: msgs)
         monkeypatch.setattr(judge, "get_run", lambda rid: {"id": rid, "agent_id": 87})
-        monkeypatch.setattr(judge, "get_agent", lambda aid: {"id": aid, "voice_protocol": protocol,
+        monkeypatch.setattr(judge, "get_agent", lambda aid, *_: {"id": aid, "voice_protocol": protocol,
                                                               "reports_flow_signals": signals})
         monkeypatch.setattr(judge, "update_conversation_verdict", lambda *a: setattr(self, "saved", a))
 

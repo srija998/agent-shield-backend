@@ -56,13 +56,13 @@ def client(monkeypatch, fake_client):
         flows_router, "get_agent_flow", lambda flow_id: (FLOW_ROW if flow_id == 1 else None)
     )
     monkeypatch.setattr(
-        flows_router, "get_agent", lambda agent_id: (AGENT_ROW if agent_id == 42 else None)
+        flows_router, "get_agent", lambda agent_id, *_: (AGENT_ROW if agent_id == 42 else None)
     )
     monkeypatch.setattr(
         flows_router, "get_test_case", lambda test_id: (TEST_CASE_ROW if test_id == 5 else None)
     )
-    monkeypatch.setattr(flows_router, "insert_run_group", lambda: 77)
-    monkeypatch.setattr(flows_router, "insert_run", lambda agent_id, group_id, ca_id: 501)
+    monkeypatch.setattr(flows_router, "insert_run_group", lambda environment="dev": 77)
+    monkeypatch.setattr(flows_router, "insert_run", lambda agent_id, group_id, ca_id, environment="dev": 501)
 
     async def fake_get_client():
         return fake_client
@@ -122,7 +122,7 @@ def test_run_test_belonging_to_a_different_node_404s(client):
 
 
 def test_run_missing_agent_404s(client, monkeypatch):
-    monkeypatch.setattr(flows_router, "get_agent", lambda agent_id: None)
+    monkeypatch.setattr(flows_router, "get_agent", lambda agent_id, *_: None)
     res = client.post("/flows/1/nodes/authentication/tests/5/run")
     assert res.status_code == 404
 

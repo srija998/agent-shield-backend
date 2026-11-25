@@ -6,20 +6,40 @@ which is the source of truth for them. Each agent carries its `customer_agent_id
 everything downstream keys off, because the same agent onboarded for two customers is two
 separate testing contexts.
 """
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.config import INVENTORY, agent_display_name
 from app.core.mock_agent import MOCK_KIND
-from app.db import get_customer_agent, get_test_cases, list_customer_agents
+from app.db import (
+    get_agent_by_name,
+    get_customer_agent,
+    get_test_cases,
+    list_agent_environments,
+    list_customer_agents,
+)
+from app.environment import current_environment
 
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
+def _configured(agent_id: int | None, env: str, cache: dict[int, bool]) -> bool:
+    """Whether the agent is set up in `env` (has a connection there)."""
+    if agent_id is None:
+        return False
+    if agent_id not in cache:
+        cache[agent_id] = any(r["environment"] == env for r in list_agent_environments(agent_id))
+    return cache[agent_id]
+
+
 @router.get("")
-def get_inventory() -> dict:
-    """Customers with their onboarded agents (internal key, display name, and DB ids)."""
-    # (customer name, agent name) -> the customer_agents row.
-    combos = {(c["customer_name"], c["agent_name"]): c for c in list_customer_agents()}
+def get_inventory(env: str = Depends(current_environment)) -> dict:
+    """Customers with their onboarded agents (internal key, display name, and DB ids), in
+    this environment: `customer_agent_id` is this environment's testing context (None when
+    the agent has none here yet) and `environment_configured` says whether the agent can be
+    reached here at all."""
+    # (customer name, agent name) -> the customer_agents row in this environment.
+    combos = {(c["customer_name"], c["agent_name"]): c for c in list_customer_agents(env)}
+    configured: dict[int, bool] = {}
     customers = []
     seeded: set[tuple[str, str]] = set()
     for c in INVENTORY:
@@ -28,14 +48,19 @@ def get_inventory() -> dict:
             name = agent_display_name(key)
             combo = combos.get((c["name"], name))
             seeded.add((c["name"], name))
+            # No context in this environment yet: still name the agent if it exists.
+            agent_row = None if combo else get_agent_by_name(name)
+            agent_id = combo["agent_id"] if combo else (agent_row["id"] if agent_row else None)
             agents.append({
                 "key": key,
                 "name": name,
                 "customer_agent_id": combo["id"] if combo else None,
-                "agent_id": combo["agent_id"] if combo else None,
+                "agent_id": agent_id,
                 # Unregistered inventory.yaml entries (combo is None) have no agents row
                 # to read modality from yet — default to "chat", same as the DB column.
-                "modality": combo["agent_modality"] if combo else "chat",
+                "modality": combo["agent_modality"] if combo else (
+                    agent_row.get("modality") if agent_row else "chat"),
+                "environment_configured": _configured(agent_id, env, configured),
             })
         customers.append({"name": c["name"], "agents": agents})
 
@@ -54,14 +79,17 @@ def get_inventory() -> dict:
             "modality": combo["agent_modality"],
             # Dry-run agents are stored like any connected agent; this lets the UI label them.
             "simulated": combo["agent_kind"] == MOCK_KIND,
+            "environment_configured": _configured(combo["agent_id"], env, configured),
         })
     # dict order follows list_customer_agents()' ORDER BY, i.e. the order they were created.
     customers.extend({"name": name, "agents": agents} for name, agents in dynamic.items())
-    return {"customers": customers}
+    return {"customers": customers, "environment": env}
 
 
 @router.get("/{customer_agent_id}/test-cases")
-def get_stored_test_cases(customer_agent_id: int) -> dict:
+def get_stored_test_cases(
+    customer_agent_id: int, env: str = Depends(current_environment),
+) -> dict:
     """The test cases saved for ONE customer-agent combination (empty list if none yet).
 
     Feeds the same Review Test Cases UI that newly generated cases go through.
@@ -71,6 +99,11 @@ def get_stored_test_cases(customer_agent_id: int) -> dict:
     combo = get_customer_agent(customer_agent_id)
     if combo is None:
         raise HTTPException(status_code=404, detail=f"customer-agent {customer_agent_id} not found")
+    if (combo.get("environment") or "dev") != env:
+        raise HTTPException(
+            status_code=400,
+            detail=f"customer-agent {customer_agent_id} belongs to {combo.get('environment')}, not {env}",
+        )
 
     cases = []
     for row in get_test_cases(customer_agent_id):
@@ -93,5 +126,6 @@ def get_stored_test_cases(customer_agent_id: int) -> dict:
         "customer_name": combo["customer_name"],
         "agent_id": combo["agent_id"],
         "agent_name": combo["agent_name"],
+        "environment": combo.get("environment") or "dev",
         "scenarios": cases,
     }

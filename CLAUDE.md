@@ -99,6 +99,11 @@ agent_environments (per-environment agent settings: URL, auth, protocol, knowled
 One AgentShield database; `customer_agents` (so test cases), `call_sources`,
 `imported_calls`, `agent_flows`, `run_groups` and `runs` carry an `environment` column
 (existing data = `dev`), and `agent_environments` holds each environment's connection.
+Requests pick one with the `X-AgentShield-Env` header (`app/environment.py`, dependency
+`current_environment`; missing = `DEFAULT_ENVIRONMENT`). Read an agent with
+`get_agent(agent_id, env)` — None when it is not set up there; never fall back to another
+environment. Runs carry their environment (row + `AgentTestInput.environment`), flows use
+their own `environment`, call imports use their call source's. `agents` columns mirror `dev`.
 
 ## Conventions
 - Run everything: `./run_all.sh` (API, 6 sample agents, Temporal + worker). Tests: `pytest`.

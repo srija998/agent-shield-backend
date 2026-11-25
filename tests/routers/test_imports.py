@@ -54,10 +54,10 @@ def state(monkeypatch):
     s = {"source": None, "run_updates": [], "started": [], "temporal_up": True}
 
     monkeypatch.setattr(imports_router, "get_agent",
-                        lambda agent_id: {"id": agent_id, "name": "Maya"} if agent_id == 7 else None)
-    monkeypatch.setattr(imports_router, "get_call_source_for_agent", lambda agent_id: s["source"])
+                        lambda agent_id, *_: {"id": agent_id, "name": "Maya"} if agent_id == 7 else None)
+    monkeypatch.setattr(imports_router, "get_call_source_for_agent", lambda agent_id, *_: s["source"])
 
-    def upsert(agent_id, name, base_url, token, list_path, call_path, mapping, headers=None):
+    def upsert(agent_id, name, base_url, token, list_path, call_path, mapping, headers=None, **_):
         old = s["source"] or {}
         s["source"] = {"id": 1, "agent_id": agent_id, "name": name, "base_url": base_url,
                        "token": token or old.get("token"), "list_path": list_path,
@@ -66,8 +66,8 @@ def state(monkeypatch):
         return s["source"]
 
     monkeypatch.setattr(imports_router, "upsert_call_source", upsert)
-    monkeypatch.setattr(imports_router, "delete_call_source", lambda agent_id: True)
-    monkeypatch.setattr(imports_router, "imported_call_history", lambda agent_id, ids: {})
+    monkeypatch.setattr(imports_router, "delete_call_source", lambda agent_id, *_: True)
+    monkeypatch.setattr(imports_router, "imported_call_history", lambda agent_id, ids, *_: {})
     monkeypatch.setattr(imports_router, "update_run",
                         lambda run_id, **kw: s["run_updates"].append((run_id, kw)))
 
@@ -215,7 +215,7 @@ def test_list_calls_uses_the_mapping_and_shows_earlier_analyses(client, monkeypa
     c = client.get("/agents/7/call-source/calls").json()["calls"][0]
     assert c["id"] == "c-100200" and c["status"] == "ended" and "+15559998888" not in repr(c)
     assert c["times_analysed"] == 0 and c["last_run_id"] is None
-    monkeypatch.setattr(imports_router, "imported_call_history", lambda agent_id, ids: {
+    monkeypatch.setattr(imports_router, "imported_call_history", lambda agent_id, ids, *_: {
         "c-100200": {"times_analysed": 2, "last_verdict": "fail", "last_severity": "high", "last_run_id": 41},
     })
     c = client.get("/agents/7/call-source/calls").json()["calls"][0]
@@ -223,7 +223,7 @@ def test_list_calls_uses_the_mapping_and_shows_earlier_analyses(client, monkeypa
 
 
 def test_list_all_sources_hides_tokens(client, monkeypatch):
-    monkeypatch.setattr(imports_router, "list_call_sources", lambda: [{
+    monkeypatch.setattr(imports_router, "list_call_sources", lambda *_: [{
         "id": 1, "agent_id": 301, "name": "Clinic log", "base_url": "https://voice.example.test",
         "token": TOKEN, "list_path": "/v1/calls", "call_path": "/v1/calls/{id}",
         "mapping_json": json.dumps(MAPPING), "updated_at": "t",
@@ -261,7 +261,7 @@ def test_import_starts_the_analysis_workflow(client, state, monkeypatch):
 
     monkeypatch.setattr(imports_router, "import_calls", fake_import)
     res = client.post("/imports", json={"agent_id": 7, "call_ids": ["abcdef12", " abcdef12 ", "abcdef34"]})
-    assert res.json() == {"run_id": 55, "calls": 2}
+    assert res.json() == {"run_id": 55, "calls": 2, "environment": "dev"}
     assert got["call_ids"] == ["abcdef12", "abcdef34"] and got["source"]["mapping"] == MAPPING
     assert state["started"] == [("agentshield-analysis-55", 55)]
 
@@ -310,8 +310,10 @@ def new_agent(state, monkeypatch):
     monkeypatch.setattr(imports_router, "insert_agent", insert_agent)
     monkeypatch.setattr(imports_router, "get_agent_by_name_and_kind",
                         lambda name, kind: {"id": 1} if name.lower() == "taken" else None)
+    monkeypatch.setattr(imports_router, "get_call_source_for_agent",
+                        lambda agent_id, *_: {"id": 9} if agent_id == 1 else None)
     monkeypatch.setattr(imports_router, "set_agent_knowledge",
-                        lambda agent_id, text, name: s.update(knowledge=(agent_id, text, name)))
+                        lambda agent_id, text, name, *_: s.update(knowledge=(agent_id, text, name)))
     monkeypatch.setattr(imports_router, "insert_agent_flow", insert_flow)
     monkeypatch.setattr(imports_router, "parse_uploaded_flow", parse)
     return s

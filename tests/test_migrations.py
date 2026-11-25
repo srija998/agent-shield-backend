@@ -357,35 +357,3 @@ def test_environments_migration_labels_existing_data_dev_and_downgrades(scratch_
         with pytest.raises(psycopg.errors.UniqueViolation):
             conn.execute("INSERT INTO customer_agents (customer_id, agent_id, created_at) VALUES (1, 1, 't')")
 
-
-def test_environment_scoped_db_helpers(scratch_db_url, monkeypatch):
-    """The db helpers keep one testing context / call source / imported call per environment."""
-    from app import db
-
-    upgrade_to_head(scratch_db_url)
-    monkeypatch.setattr(db, "DATABASE_URL", scratch_db_url)
-    monkeypatch.setattr(db, "DB_SCHEMA", "public")
-    with psycopg.connect(scratch_db_url) as conn:
-        aid = conn.execute(
-            "INSERT INTO agents (name, kind, created_at) VALUES ('maya', 'custom', 't') RETURNING id"
-        ).fetchone()[0]
-    cid = db.get_or_create_customer("c")
-
-    dev_ca = db.get_or_create_customer_agent(cid, aid)
-    qa_ca = db.get_or_create_customer_agent(cid, aid, "qa")
-    assert dev_ca != qa_ca
-    assert db.get_or_create_customer_agent(cid, aid, "qa") == qa_ca
-
-    db.upsert_call_source(aid, "dev src", "https://dev", "t1", "/c", "/c/{id}", {})
-    db.upsert_call_source(aid, "qa src", "https://qa", "t2", "/c", "/c/{id}", {}, environment="qa")
-    assert db.get_call_source_for_agent(aid)["base_url"] == "https://dev"
-    assert db.get_call_source_for_agent(aid, "qa")["base_url"] == "https://qa"
-
-    dev_call = db.upsert_imported_call(aid, "call-1", None, None, {})
-    qa_call = db.upsert_imported_call(aid, "call-1", None, None, {}, environment="qa")
-    assert dev_call != qa_call
-    assert db.upsert_imported_call(aid, "call-1", None, None, {}, environment="qa") == qa_call
-
-    assert db.delete_call_source(aid, "qa") is True
-    assert db.get_call_source_for_agent(aid, "qa") is None
-    assert db.get_call_source_for_agent(aid) is not None

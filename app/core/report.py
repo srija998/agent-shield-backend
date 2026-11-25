@@ -50,6 +50,8 @@ def report_payload(run: dict) -> dict:
         "conversations": [c for c in conversations if c],
         # Dry run: an LLM played the agent, so these results are a prediction.
         "simulated": is_mock(get_agent(run["agent_id"])),
+        # Which environment of the agent was tested (dev / qa / uat ...).
+        "environment": run.get("environment") or "dev",
         # Recorded real calls imported from a call source, personal details hidden.
         "imported": run.get("source") == "imported",
     }
@@ -112,4 +114,5 @@ def result_summary(run_id: int) -> dict:
         # Pass this back as `scenarios` to test the next attempt with the same suite.
         "suite": _suite(run_id),
         "simulated": is_mock(get_agent(run["agent_id"])),
+        "environment": run.get("environment") or "dev",
     }

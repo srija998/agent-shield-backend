@@ -298,9 +298,10 @@ result back when it finishes, with no polling.
 - **Workflow:** `agentshield` (the `AgentShieldTestWorkflow` class) on task queue `agentshield`
   (`TEMPORAL_TASK_QUEUE`).
   Input: `{"agent_id", "customer_agent_id"?, "tests"?, "guidance"?, "knowledge"?,
-  "scenarios"?}`. Result: `run_id`, `group_id`, `status`, `reliability_score`, `total`,
+  "scenarios"?, "environment"?}` (`environment` = `dev` by default; the agent must be set up
+  there). Result: `run_id`, `group_id`, `status`, `reliability_score`, `total`,
   `passed`, `failed`, `failures` (each with `scenario`, `cause`, `suggested_fix`,
-  `evidence`), and `suite`. Pass `suite` back as `scenarios` to test the next attempt with the
+  `evidence`), `suite` and `environment`. Pass `suite` back as `scenarios` to test the next attempt with the
   same test cases. Query `progress` for `{"stage", "group_id", "run_id"}` while it runs.
 - **Same API tokens as the HTTP login.** The caller signs each workflow start with its token
   (`app/temporal/auth.py`; the token itself is never sent or stored in Temporal), and the
@@ -360,9 +361,23 @@ your own from the UI (**Connect Your AI Agent**) or via `POST /agents`. If an ag
 docs and only a generic description, `app/core/discover.py` asks it a few neutral questions
 and infers a description (`POST /agents/{id}/discover`, also run automatically).
 
+## Environments (dev / QA / UAT of the agent under test)
+One AgentShield tests every environment of an agent (e.g. Maya dev, QA and UAT). Each
+environment has its own connection (URL, auth, protocol), knowledge, test cases, flows, call
+source and runs, all in the one database (migration 0007). The UI sends the chosen
+environment as the `X-AgentShield-Env` header on every request; without it a request is in
+`DEFAULT_ENVIRONMENT`. An agent not set up in an environment is refused there (409) — never
+reached with another environment's settings. `ENVIRONMENTS` / `DEFAULT_ENVIRONMENT` configure
+the list. Reports and results carry `environment`.
+
 ## API at a glance
+- `GET /environments` — the configured environments and the default.
 - `/agents` — list, get, register/update (`POST`), `/{id}/probe` (real connection check),
-  `/{id}/discover`, `/{id}/knowledge`.
+  `/{id}/discover`, `/{id}/knowledge`; `GET /{id}/environments`,
+  `PUT /{id}/environments/{env}` (set the agent up in an environment),
+  `POST /{id}/environments/{env}/copy-from/{source}` (copy settings, knowledge, flows and test
+  cases; the target's own `endpoint_url` / `auth_header` are given, the call source is not
+  copied).
 - `/runs` — `POST /scenarios` (generate for review), `POST /scenarios/one`, `POST /test-cases`
   (save), `POST ""` / `POST /group` (run one / several agents), `GET /{id}`, `GET /{id}/report`,
   `GET /group/{id}`, `GET /group/{id}/report`, `GET /demo/report`.
