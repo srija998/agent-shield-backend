@@ -362,7 +362,13 @@ def test_normal_scenario_scripts_still_work(client, monkeypatch):
     assert client.post("/flows/9/scenarios/0000000000000000/run").status_code == 404
 
 
-def test_nothing_outside_flow_scenarios_is_touched(client, forbidden):
+def test_nothing_outside_flow_scenarios_is_touched(client, forbidden, monkeypatch):
+    # Drafting a script is flow-scenario work, but it must not reach the real LLM in a test
+    # (the llm.chat trap misses it: node_script holds its own reference to chat).
+    async def offline(*a, **kw):
+        raise node_script.NodeScriptError(["no LLM in tests"])
+
+    monkeypatch.setattr(R, "generate_interrupt_script", offline)
     ids = [s["id"] for s in _preview(client)["interrupt_scenarios"]]
     _save(client, ids)
     client.post(f"/flows/9/scenarios/{ids[0]}/script")
