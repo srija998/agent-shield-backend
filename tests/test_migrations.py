@@ -21,7 +21,7 @@ from app.db_migrations import (
 EXPECTED_TABLES = {
     "agents", "runs", "scenarios", "conversations", "messages", "customers",
     "customer_agents", "test_cases", "run_groups", "agent_flows", "flow_scenarios",
-    "call_sources", "imported_calls",
+    "call_sources", "imported_calls", "agent_environments",
 }
 
 
@@ -282,3 +282,110 @@ def test_run_group_request_id_makes_batch_insert_idempotent(scratch_db_url, monk
 
     command.downgrade(alembic_config(scratch_db_url), "0005")
     assert "request_id" not in _columns(scratch_db_url, "run_groups")
+
+
+def test_environments_migration_labels_existing_data_dev_and_downgrades(scratch_db_url):
+    """0007 copies each agent's settings into a 'dev' agent_environments row, labels every
+    existing row 'dev', and lets the same agent hold one context / call source / imported
+    call per environment. Downgrade refuses while non-dev data exists, then reverses."""
+    from alembic import command
+
+    cfg = alembic_config(scratch_db_url)
+    command.upgrade(cfg, "0006")
+    with psycopg.connect(scratch_db_url) as conn:
+        conn.execute(
+            "INSERT INTO agents (name, kind, endpoint_url, auth_header, knowledge, created_at) "
+            "VALUES ('maya', 'custom', 'https://dev.example.test/chat', 'Bearer d', 'docs', 't0')"
+        )
+        conn.execute("INSERT INTO customers (name, created_at) VALUES ('c', 't')")
+        conn.execute("INSERT INTO customer_agents (customer_id, agent_id, created_at) VALUES (1, 1, 't')")
+        conn.execute("INSERT INTO runs (agent_id, status) VALUES (1, 'done')")
+        conn.execute(
+            "INSERT INTO call_sources (agent_id, name, base_url, list_path, call_path, "
+            "mapping_json, created_at, updated_at) VALUES (1, 'n', 'https://x', '/c', '/c/{id}', '{}', 't', 't')"
+        )
+        conn.execute(
+            "INSERT INTO imported_calls (agent_id, external_id, imported_at, last_imported_at) "
+            "VALUES (1, 'call-1', 't', 't')"
+        )
+
+    command.upgrade(cfg, "0007")
+    with psycopg.connect(scratch_db_url) as conn:
+        env_row = conn.execute(
+            "SELECT environment, endpoint_url, auth_header, knowledge, http_method, voice_protocol "
+            "FROM agent_environments WHERE agent_id = 1"
+        ).fetchone()
+        assert env_row == ("dev", "https://dev.example.test/chat", "Bearer d", "docs", "POST", "http_json")
+        for table in ("customer_agents", "runs", "call_sources", "imported_calls"):
+            assert conn.execute(f"SELECT environment FROM {table}").fetchone() == ("dev",)
+
+        # The same agent can now be set up separately for QA.
+        conn.execute(
+            "INSERT INTO agent_environments (agent_id, environment, endpoint_url, created_at, updated_at) "
+            "VALUES (1, 'qa', 'https://qa.example.test/chat', 't', 't')"
+        )
+        conn.execute(
+            "INSERT INTO customer_agents (customer_id, agent_id, environment, created_at) VALUES (1, 1, 'qa', 't')"
+        )
+        conn.execute(
+            "INSERT INTO call_sources (agent_id, environment, name, base_url, list_path, call_path, "
+            "mapping_json, created_at, updated_at) VALUES (1, 'qa', 'n', 'https://q', '/c', '/c/{id}', '{}', 't', 't')"
+        )
+        conn.execute(
+            "INSERT INTO imported_calls (agent_id, environment, external_id, imported_at, last_imported_at) "
+            "VALUES (1, 'qa', 'call-1', 't', 't')"
+        )
+        # ...but still only once per environment.
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute(
+                "INSERT INTO customer_agents (customer_id, agent_id, environment, created_at) VALUES (1, 1, 'qa', 't')"
+            )
+
+    with pytest.raises(Exception, match="non-dev environment data"):
+        command.downgrade(cfg, "0006")
+    assert current_revision(scratch_db_url) == "0007"
+
+    with psycopg.connect(scratch_db_url) as conn:
+        for table in ("imported_calls", "call_sources", "customer_agents", "agent_environments"):
+            conn.execute(f"DELETE FROM {table} WHERE environment = 'qa'")
+    command.downgrade(cfg, "0006")
+    assert "agent_environments" not in _tables(scratch_db_url)
+    for table in ("customer_agents", "runs", "call_sources", "imported_calls", "agent_flows", "run_groups"):
+        assert "environment" not in _columns(scratch_db_url, table)
+    with psycopg.connect(scratch_db_url) as conn:
+        assert conn.execute("SELECT endpoint_url FROM agents").fetchone() == ("https://dev.example.test/chat",)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute("INSERT INTO customer_agents (customer_id, agent_id, created_at) VALUES (1, 1, 't')")
+
+
+def test_environment_scoped_db_helpers(scratch_db_url, monkeypatch):
+    """The db helpers keep one testing context / call source / imported call per environment."""
+    from app import db
+
+    upgrade_to_head(scratch_db_url)
+    monkeypatch.setattr(db, "DATABASE_URL", scratch_db_url)
+    monkeypatch.setattr(db, "DB_SCHEMA", "public")
+    with psycopg.connect(scratch_db_url) as conn:
+        aid = conn.execute(
+            "INSERT INTO agents (name, kind, created_at) VALUES ('maya', 'custom', 't') RETURNING id"
+        ).fetchone()[0]
+    cid = db.get_or_create_customer("c")
+
+    dev_ca = db.get_or_create_customer_agent(cid, aid)
+    qa_ca = db.get_or_create_customer_agent(cid, aid, "qa")
+    assert dev_ca != qa_ca
+    assert db.get_or_create_customer_agent(cid, aid, "qa") == qa_ca
+
+    db.upsert_call_source(aid, "dev src", "https://dev", "t1", "/c", "/c/{id}", {})
+    db.upsert_call_source(aid, "qa src", "https://qa", "t2", "/c", "/c/{id}", {}, environment="qa")
+    assert db.get_call_source_for_agent(aid)["base_url"] == "https://dev"
+    assert db.get_call_source_for_agent(aid, "qa")["base_url"] == "https://qa"
+
+    dev_call = db.upsert_imported_call(aid, "call-1", None, None, {})
+    qa_call = db.upsert_imported_call(aid, "call-1", None, None, {}, environment="qa")
+    assert dev_call != qa_call
+    assert db.upsert_imported_call(aid, "call-1", None, None, {}, environment="qa") == qa_call
+
+    assert db.delete_call_source(aid, "qa") is True
+    assert db.get_call_source_for_agent(aid, "qa") is None
+    assert db.get_call_source_for_agent(aid) is not None

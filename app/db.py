@@ -621,7 +621,7 @@ def get_agent_by_name(name: str) -> dict | None:
     return row
 
 
-def get_or_create_customer_agent(customer_id: int, agent_id: int) -> int:
+def get_or_create_customer_agent(customer_id: int, agent_id: int, environment: str = "dev") -> int:
     """Id of the customer-agent testing context, inserting it the first time.
 
     This row — not the agent — is what test cases hang off, so the same agent
@@ -629,11 +629,12 @@ def get_or_create_customer_agent(customer_id: int, agent_id: int) -> int:
     """
     conn = get_conn()
     cur = conn.execute(
-        """INSERT INTO customer_agents (customer_id, agent_id, created_at)
-           VALUES (%s, %s, %s)
-           ON CONFLICT (customer_id, agent_id) DO UPDATE SET customer_id = EXCLUDED.customer_id
+        """INSERT INTO customer_agents (customer_id, agent_id, environment, created_at)
+           VALUES (%s, %s, %s, %s)
+           ON CONFLICT (customer_id, agent_id, environment)
+           DO UPDATE SET customer_id = EXCLUDED.customer_id
            RETURNING id""",
-        (customer_id, agent_id, now_iso()),
+        (customer_id, agent_id, environment, now_iso()),
     )
     caid = cur.fetchone()["id"]
     conn.commit()
@@ -969,10 +970,11 @@ def get_call_source(source_id: int) -> dict | None:
     return row
 
 
-def get_call_source_for_agent(agent_id: int) -> dict | None:
+def get_call_source_for_agent(agent_id: int, environment: str = "dev") -> dict | None:
     conn = get_conn()
     row = conn.execute(
-        "SELECT * FROM call_sources WHERE agent_id = %s", (agent_id,)
+        "SELECT * FROM call_sources WHERE agent_id = %s AND environment = %s",
+        (agent_id, environment),
     ).fetchone()
     conn.close()
     return row
@@ -981,6 +983,7 @@ def get_call_source_for_agent(agent_id: int) -> dict | None:
 def upsert_call_source(
     agent_id: int, name: str, base_url: str, token: str | None,
     list_path: str, call_path: str, mapping: dict, headers: dict | None = None,
+    environment: str = "dev",
 ) -> dict:
     """Create or replace the agent's call source. `token=None` keeps the saved token, so
     editing the name, URL, paths or mapping never makes the user paste the token again."""
@@ -988,10 +991,10 @@ def upsert_call_source(
     conn = get_conn()
     row = conn.execute(
         """INSERT INTO call_sources
-               (agent_id, name, base_url, token, list_path, call_path, mapping_json,
-                headers_json, created_at, updated_at)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-           ON CONFLICT (agent_id) DO UPDATE SET
+               (agent_id, environment, name, base_url, token, list_path, call_path,
+                mapping_json, headers_json, created_at, updated_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+           ON CONFLICT (agent_id, environment) DO UPDATE SET
                name = EXCLUDED.name,
                base_url = EXCLUDED.base_url,
                token = COALESCE(EXCLUDED.token, call_sources.token),
@@ -1001,7 +1004,7 @@ def upsert_call_source(
                headers_json = EXCLUDED.headers_json,
                updated_at = EXCLUDED.updated_at
            RETURNING *""",
-        (agent_id, name, base_url, token, list_path, call_path, _json.dumps(mapping),
+        (agent_id, environment, name, base_url, token, list_path, call_path, _json.dumps(mapping),
          _json.dumps(headers or {}), now, now),
     ).fetchone()
     conn.commit()
@@ -1009,9 +1012,12 @@ def upsert_call_source(
     return row
 
 
-def delete_call_source(agent_id: int) -> bool:
+def delete_call_source(agent_id: int, environment: str = "dev") -> bool:
     conn = get_conn()
-    cur = conn.execute("DELETE FROM call_sources WHERE agent_id = %s", (agent_id,))
+    cur = conn.execute(
+        "DELETE FROM call_sources WHERE agent_id = %s AND environment = %s",
+        (agent_id, environment),
+    )
     conn.commit()
     conn.close()
     return cur.rowcount > 0
@@ -1050,11 +1056,11 @@ IMPORTED_CALL_COLUMNS = (
 
 def upsert_imported_call(
     agent_id: int, external_id: str, call_source_id: int | None,
-    source_format: str | None, facts: dict,
+    source_format: str | None, facts: dict, environment: str = "dev",
 ) -> int:
     """Create the call's record, or refresh it when the call is analysed again.
 
-    Unique on (agent_id, external_id): re-importing a call never creates a second record.
+    Unique on (agent_id, environment, external_id): re-importing a call never creates a second record.
     `facts` holds IMPORTED_CALL_COLUMNS (already redacted). Returns the record id.
     """
     now = now_iso()
@@ -1064,16 +1070,16 @@ def upsert_imported_call(
     conn = get_conn()
     row = conn.execute(
         f"""INSERT INTO imported_calls
-               (agent_id, external_id, call_source_id, source_format, {cols},
+               (agent_id, environment, external_id, call_source_id, source_format, {cols},
                 imported_at, last_imported_at)
-            VALUES (%s, %s, %s, %s, {placeholders}, %s, %s)
-            ON CONFLICT (agent_id, external_id) DO UPDATE SET
+            VALUES (%s, %s, %s, %s, %s, {placeholders}, %s, %s)
+            ON CONFLICT (agent_id, environment, external_id) DO UPDATE SET
                call_source_id = EXCLUDED.call_source_id,
                source_format = EXCLUDED.source_format,
                {updates},
                last_imported_at = EXCLUDED.last_imported_at
             RETURNING id""",
-        (agent_id, external_id, call_source_id, source_format,
+        (agent_id, environment, external_id, call_source_id, source_format,
          *(facts.get(c) for c in IMPORTED_CALL_COLUMNS), now, now),
     ).fetchone()
     conn.commit()
@@ -1090,7 +1096,9 @@ def get_imported_call(imported_call_id: int) -> dict | None:
     return row
 
 
-def imported_call_history(agent_id: int, external_ids: list[str]) -> dict[str, dict]:
+def imported_call_history(
+    agent_id: int, external_ids: list[str], environment: str = "dev",
+) -> dict[str, dict]:
     """For each call id already analysed for this agent: how many times, and the latest
     finished verdict, and the run holding that verdict (its saved report). Calls never
     analysed are absent."""
@@ -1108,9 +1116,9 @@ def imported_call_history(agent_id: int, external_ids: list[str]) -> dict[str, d
                      FILTER (WHERE c.verdict IS NOT NULL))[1] AS last_run_id
            FROM imported_calls ic
            LEFT JOIN conversations c ON c.imported_call_id = ic.id
-           WHERE ic.agent_id = %s AND ic.external_id = ANY(%s)
+           WHERE ic.agent_id = %s AND ic.environment = %s AND ic.external_id = ANY(%s)
            GROUP BY ic.external_id""",
-        (agent_id, list(external_ids)),
+        (agent_id, environment, list(external_ids)),
     ).fetchall()
     conn.close()
     return {r["external_id"]: dict(r) for r in rows}
