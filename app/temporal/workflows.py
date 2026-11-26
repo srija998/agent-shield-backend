@@ -49,6 +49,7 @@ with workflow.unsafe.imports_passed_through():
         play_scenario,
         play_voice_scenario,
         prepare_scenarios,
+        save_report_pdf,
     )
     from app.temporal.policies import options_for
 
@@ -63,6 +64,20 @@ DEFAULT_AGENT_CONCURRENCY = 3
 # agents are actually running, and passes it in. The shares of concurrently-running
 # children sum to the worker ceiling, so this divides the pool rather than multiplying it.
 DEFAULT_WORK_SHARE = 2
+
+
+async def _save_report_pdf(run_id: int) -> None:
+    """Save the finished run's report as a PDF in object storage. Best effort: the run is
+    already scored and marked finished, so a storage problem only means no PDF (logged),
+    never a failed run."""
+    try:
+        await workflow.execute_activity(
+            save_report_pdf, run_id, **options_for(save_report_pdf)
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        workflow.logger.warning("saving the PDF report of run %s failed: %s", run_id, e)
 
 
 @dataclass
@@ -240,6 +255,7 @@ class AgentTestWorkflow:
             result = await workflow.execute_activity(
                 finalize_run, inp.run_id, **options_for(finalize_run)
             )
+            await _save_report_pdf(inp.run_id)
             return {
                 # finalize_run reports "error" when the agent never once answered, and the
                 # group summary below counts anything other than "done" as an errored run.
@@ -407,6 +423,7 @@ class CallAnalysisWorkflow:
                 finalize_imported_run, args=[inp.run_id, groups],
                 **options_for(finalize_imported_run),
             )
+            await _save_report_pdf(inp.run_id)
             return {
                 "status": "done",
                 "run_id": inp.run_id,

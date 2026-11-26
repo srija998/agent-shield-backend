@@ -306,9 +306,14 @@ async def build_report(run_id: int) -> dict:
             "suite": [{"title": "Interrupt"}]}
 
 
+@activity.defn(name="save_report_pdf")
+async def save_report_pdf(run_id: int) -> None:
+    return None
+
+
 STUBS = [create_test_batch, load_agent, persist_suite, play_scenario, list_conversation_ids,
          judge_conversation_by_id, list_failed_conversation_ids, explain_conversation_by_id,
-         finalize_run, fail_run, build_report]
+         finalize_run, fail_run, build_report, save_report_pdf]
 
 
 # Not sandboxed: the sandbox would re-import this whole test module (pytest included).

@@ -410,6 +410,7 @@ def update_run(
     reliability_score: float | None = None,
     breakdown_json: str | None = None,
     finished: bool = False,
+    report_pdf_key: str | None = None,
 ) -> None:
     sets, vals = [], []
     if status is not None:
@@ -420,6 +421,8 @@ def update_run(
         sets.append("breakdown_json = %s"); vals.append(breakdown_json)
     if finished:
         sets.append("finished_at = %s"); vals.append(now_iso())
+    if report_pdf_key is not None:
+        sets.append("report_pdf_key = %s"); vals.append(report_pdf_key)
     if not sets:
         return
     vals.append(run_id)

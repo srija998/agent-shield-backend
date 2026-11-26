@@ -55,6 +55,7 @@ from app.core.activities import (
     play_voice_scenario,
     prepare_scenarios,
     replay_scenario,
+    save_report_pdf,
 )
 from app.temporal.auth import VERIFY_CALLER_OPTIONS, verify_caller
 
@@ -184,6 +185,14 @@ _OPTIONS: dict[str, dict[str, Any]] = {
         "schedule_to_close_timeout": timedelta(minutes=2),
         "retry_policy": _DB,
     },
+    "save_report_pdf": {
+        # idempotency: by construction — the object key is fixed per run, so a retry
+        # overwrites the same file and rewrites the same runs.report_pdf_key.
+        # Object storage outages usually clear quickly; boto3 also retries each request.
+        "start_to_close_timeout": timedelta(seconds=60),
+        "schedule_to_close_timeout": timedelta(minutes=3),
+        "retry_policy": _DB,
+    },
     "fail_run": {
         # idempotency: a single UPDATE to fixed values. Repeating it only rewrites
         # finished_at, which no logic reads for correctness.
@@ -308,4 +317,5 @@ ALL_ACTIVITIES: list[Callable[..., Any]] = [
     load_replay_context,
     group_run_failures,
     finalize_imported_run,
+    save_report_pdf,
 ]

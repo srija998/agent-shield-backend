@@ -181,6 +181,29 @@ def build_report(run_id: int) -> dict:
     return result_summary(run_id)
 
 
+@activity.defn
+def save_report_pdf(run_id: int) -> str | None:
+    """SYNC ACTIVITY. Build the run's report as a PDF, upload it to object storage
+    (app.core.storage) and remember its key on the run. Returns the key, or None when
+    storage is not configured (S3_BUCKET empty)."""
+    from app.core import storage
+    from app.core.report import report_payload
+    from app.core.report_pdf import build_report_pdf
+
+    if not storage.enabled():
+        return None
+    run = get_run(run_id)
+    if run is None:
+        return None
+    run = dict(run)
+    agent = get_agent(run["agent_id"])
+    agent_name = agent["name"] if agent else f"Agent {run['agent_id']}"
+    pdf = build_report_pdf(report_payload(run), agent_name)
+    key = storage.upload_report(run.get("environment") or "dev", run_id, pdf)
+    update_run(run_id, report_pdf_key=key)
+    return key
+
+
 # ---------------------------------------------------------------------------
 # Execution
 # ---------------------------------------------------------------------------
