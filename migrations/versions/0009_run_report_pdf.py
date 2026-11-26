@@ -1,8 +1,8 @@
 """Where each run's PDF report is saved in object storage (S3, MinIO locally).
 
-runs.report_pdf_key is the object key inside S3_BUCKET, e.g.
-`qa/agent-shield/reports/run-42.pdf`. NULL = no PDF saved (storage not configured, the
-upload failed, or the run is older than this feature).
+runs.report_pdf_key is the saved file's location, `<tenant bucket>/<key>`, e.g.
+`venice-imports-nonprod/qa/agent-shield/reports/run-42.pdf`. NULL = no PDF saved
+(storage not configured, the upload failed, or the run is older than this feature).
 
 Revision ID: 0009
 Revises: 0008

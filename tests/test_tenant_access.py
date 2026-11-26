@@ -81,12 +81,12 @@ def test_pdf_report_downloads_only_inside_the_tenant(world, client, monkeypatch)
     monkeypatch.setattr(storage, "download_report", lambda key: b"%PDF-" + key.encode())
     run_a, run_b = db.insert_run(world["agent_a"]), db.insert_run(world["agent_b"])
     for run_id in (run_a, run_b):
-        db.update_run(run_id, report_pdf_key=f"dev/agent-shield/reports/run-{run_id}.pdf")
+        db.update_run(run_id, report_pdf_key=f"bucket/dev/agent-shield/reports/run-{run_id}.pdf")
     h = _bearer(world["asha"])
 
     own = client.get(f"/runs/{run_a}/report.pdf", headers=h)
     assert own.status_code == 200 and own.headers["content-type"] == "application/pdf"
-    assert own.content == f"%PDF-dev/agent-shield/reports/run-{run_a}.pdf".encode()
+    assert own.content == f"%PDF-bucket/dev/agent-shield/reports/run-{run_a}.pdf".encode()
     assert client.get(f"/runs/{run_b}/report.pdf", headers=h).status_code == 404
 
 

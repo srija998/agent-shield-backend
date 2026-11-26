@@ -53,6 +53,7 @@ from app.db import (
     get_conversations_for_run,
     get_messages,
     get_run,
+    get_tenant,
     get_scenario,
     replace_scenarios,
     update_run,
@@ -184,8 +185,9 @@ def build_report(run_id: int) -> dict:
 @activity.defn
 def save_report_pdf(run_id: int) -> str | None:
     """SYNC ACTIVITY. Build the run's report as a PDF, upload it to object storage
-    (app.core.storage) and remember its key on the run. Returns the key, or None when
-    storage is not configured (S3_BUCKET empty)."""
+    in its tenant's bucket (app.core.storage) and remember where on the run. Returns that
+    `<bucket>/<key>` location, or None when storage is not configured or the run's agent
+    is gone (no tenant, so no bucket)."""
     from app.core import storage
     from app.core.report import report_payload
     from app.core.report_pdf import build_report_pdf
@@ -197,11 +199,13 @@ def save_report_pdf(run_id: int) -> str | None:
         return None
     run = dict(run)
     agent = get_agent(run["agent_id"])
-    agent_name = agent["name"] if agent else f"Agent {run['agent_id']}"
-    pdf = build_report_pdf(report_payload(run), agent_name)
-    key = storage.upload_report(run.get("environment") or "dev", run_id, pdf)
-    update_run(run_id, report_pdf_key=key)
-    return key
+    tenant = get_tenant(agent["tenant_id"]) if agent else None
+    if tenant is None:
+        return None
+    pdf = build_report_pdf(report_payload(run), agent["name"])
+    location = storage.upload_report(tenant["name"], run.get("environment") or "dev", run_id, pdf)
+    update_run(run_id, report_pdf_key=location)
+    return location
 
 
 # ---------------------------------------------------------------------------
