@@ -134,8 +134,10 @@ def create_test_batch(request: dict) -> dict:
     """SYNC ACTIVITY. Check one test request and create its group and run rows.
 
     The setup step of AgentShieldTestWorkflow — the same checks and writes as POST /runs
-    (app.core.launch.create_batch). `request` holds agent_id, customer_agent_id, tests,
-    guidance, knowledge and scenarios. Returns create_batch's dict.
+    (app.core.launch.create_batch). `request` holds agent_id, environment,
+    customer_agent_id, tests, guidance, knowledge and scenarios, already checked for
+    presence by the workflow (check_request); this checks the environment and test types
+    exist. Returns create_batch's dict.
 
     Tagged with this workflow run's id, so a retry after a crash finds the batch it
     already created instead of making a second one. A request that can never succeed
@@ -146,8 +148,15 @@ def create_test_batch(request: dict) -> dict:
     """
     from app.auth import Caller
     from app.core.launch import LaunchError, Target, create_batch
+    from app.core.scenarios import VALID_TYPES
 
-    environment = request.get("environment") or "dev"
+    environment = request["environment"]  # required: never defaults to another environment
+    unknown = sorted(set(request.get("tests") or []) - VALID_TYPES)
+    if unknown:
+        raise ApplicationError(
+            f"unknown test types {unknown}; expected some of {sorted(VALID_TYPES)}",
+            type="BadRequest", non_retryable=True,
+        )
     caller = Caller.from_dict(request.get("caller"))
     if caller is not None and not caller.allows(environment):
         raise ApplicationError(

@@ -27,10 +27,11 @@ psycopg and httpx. Passing them through is safe precisely because workflow code 
 references the activity *functions*, never calls them.
 """
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from app.core.activities import (
@@ -446,11 +447,16 @@ class CallAnalysisWorkflow:
 class AgentShieldRequest:
     """What a Temporal caller (e.g. Maya's self-healing loop) asks AgentShield to do.
 
-    A plain dict with these keys works too: Temporal's JSON converter fills the dataclass.
-    The caller's API token is NOT part of this. It travels as a signed header
-    (app.temporal.auth.AgentShieldAuthInterceptor).
+    Sent as a plain dict (JSON object) with these keys. Required: `agent_id`,
+    `environment`, and something to run — a non-empty `tests` list or a `scenarios` suite.
+    Anything missing, of the wrong type or unknown fails the workflow at once with every
+    problem listed (see check_request). The caller's API token is NOT part of this. It
+    travels as a signed header (app.temporal.auth.AgentShieldAuthInterceptor).
     """
     agent_id: int
+    # Which environment of the agent to test: "dev", "qa", "uat"... (ENVIRONMENTS). The
+    # agent must be set up there; the run, its result and its PDF report are filed under it.
+    environment: str
     customer_agent_id: int | None = None
     # Test categories to generate when no suite is given (same as POST /runs "tests").
     tests: list[str] = field(default_factory=list)
@@ -459,9 +465,46 @@ class AgentShieldRequest:
     # A suite to run as is. Pass the previous result's "suite" back here to test the next
     # attempt with the same scenarios; leave empty to generate a fresh suite.
     scenarios: list[dict] | None = None
-    # Which environment of the agent to test: "dev", "qa", "uat"... (ENVIRONMENTS). The
-    # agent must be set up there; the result says which one was tested.
-    environment: str = "dev"
+
+
+def check_request(req) -> AgentShieldRequest:
+    """The caller's request as an AgentShieldRequest, or a non-retryable "InvalidRequest"
+    failure naming everything that is missing, of the wrong type or unknown — all at once,
+    so a caller fixes its request in one go. Pure (no I/O), so safe in workflow code;
+    whether the environment and test types exist is checked in create_test_batch."""
+    if not isinstance(req, dict):
+        problems = ["the request must be a JSON object"]
+    else:
+        known = {f.name for f in fields(AgentShieldRequest)}
+        problems = [f"unknown field {k!r}" for k in sorted(set(req) - known)]
+        agent_id, env = req.get("agent_id"), req.get("environment")
+        if agent_id is None:
+            problems.append("missing 'agent_id'")
+        elif type(agent_id) is not int or agent_id <= 0:
+            problems.append("'agent_id' must be a positive whole number")
+        if env is None or (isinstance(env, str) and not env.strip()):
+            problems.append("missing 'environment' (the agent's environment to test, e.g. dev, qa or uat)")
+        elif not isinstance(env, str):
+            problems.append("'environment' must be text, e.g. \"qa\"")
+        tests, scenarios = req.get("tests"), req.get("scenarios")
+        if tests is not None and not (isinstance(tests, list) and all(isinstance(t, str) for t in tests)):
+            problems.append("'tests' must be a list of test types, e.g. [\"support\"]")
+        if scenarios is not None and not (isinstance(scenarios, list) and all(isinstance(s, dict) for s in scenarios)):
+            problems.append("'scenarios' must be a list of scenario objects")
+        if not tests and not scenarios:
+            problems.append("missing what to run: give 'tests' (test types to generate) or 'scenarios' (a suite to run)")
+        cid = req.get("customer_agent_id")
+        if cid is not None and (type(cid) is not int or cid <= 0):
+            problems.append("'customer_agent_id' must be a positive whole number")
+        for name in ("guidance", "knowledge"):
+            if req.get(name) is not None and not isinstance(req[name], str):
+                problems.append(f"{name!r} must be text")
+    if problems:
+        raise ApplicationError(
+            "Invalid AgentShield request: " + "; ".join(problems),
+            type="InvalidRequest", non_retryable=True,
+        )
+    return AgentShieldRequest(**{k: v for k, v in req.items() if v is not None})
 
 
 # Registered as "agentshield": the name outside callers (Maya's loop) start it by.
@@ -476,8 +519,10 @@ class AgentShieldTestWorkflow:
     app.core.report.result_summary's dict plus `group_id`.
 
     Before any of it runs, the worker checks the caller's API token
-    (app.temporal.auth.AuthWorkerInterceptor). A request that can never succeed (unknown
-    agent, invalid suite) fails the workflow with the reason as the error message.
+    (app.temporal.auth.AuthWorkerInterceptor). Then the request itself (check_request): a
+    missing, mistyped or unknown field fails the workflow at once, every problem listed.
+    A request that can never succeed (unknown agent or environment, invalid suite) fails
+    the workflow with the reason as the error message.
 
     `progress` can be queried at any time: {"stage", "group_id", "run_id"}.
     """
@@ -492,7 +537,11 @@ class AgentShieldTestWorkflow:
         return {"stage": self._stage, "group_id": self._group_id, "run_id": self._run_id}
 
     @workflow.run
-    async def run(self, req: AgentShieldRequest) -> dict:
+    async def run(self, req: dict) -> dict:
+        # A plain dict, not AgentShieldRequest: a missing field would otherwise break
+        # Temporal's conversion before this code runs, and the workflow would retry forever
+        # instead of failing with a message. The token check has already passed here.
+        req = check_request(req)
         self._stage = "creating run"
         batch = await workflow.execute_activity(
             create_test_batch,

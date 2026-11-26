@@ -110,6 +110,7 @@ async def test_temporal_batch_follows_the_same_rules(world):
     for request, message in (
         ({"agent_id": world["agent_a"], "environment": "qa"}, "not allowed in qa"),
         ({"agent_id": world["agent_b"], "environment": "dev"}, "not found"),
+        ({"agent_id": world["agent_a"], "environment": "dev", "tests": ["supprt"]}, "unknown test types"),
     ):
         with pytest.raises(ApplicationError, match=message):
             await run(create_test_batch, {**request, "caller": asha.to_dict()})

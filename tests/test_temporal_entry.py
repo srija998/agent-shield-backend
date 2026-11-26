@@ -17,6 +17,7 @@ from datetime import timedelta
 import pytest
 from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowFailureError
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -24,7 +25,9 @@ from app import auth
 from app.core import launch, report
 from app.temporal import auth as tauth
 from app.temporal.auth import AgentShieldAuthInterceptor, AuthWorkerInterceptor, verify_caller
-from app.temporal.workflows import AgentShieldTestWorkflow, AgentTestWorkflow, RunGroupWorkflow
+from app.temporal.workflows import (
+    AgentShieldTestWorkflow, AgentTestWorkflow, RunGroupWorkflow, check_request,
+)
 
 TOKEN = "maya-loop-token-0123456789abcdef"
 QUEUE = "agentshield-test"
@@ -325,7 +328,7 @@ class OutsiderWorkflow:
     async def run(self) -> dict:
         return await workflow.execute_child_workflow(
             AgentShieldTestWorkflow.run,
-            {"agent_id": 7, "scenarios": [{"title": "x"}]},
+            {"agent_id": 7, "environment": "dev", "scenarios": [{"title": "x"}]},
             id=f"outsider-child-{workflow.info().workflow_id}",
             task_queue=QUEUE,
         )
@@ -359,7 +362,8 @@ def _client(e, token=None) -> Client:
 
 
 def _request():
-    return {"agent_id": 7, "scenarios": [{"title": "Interrupt", "user_goal": "g"}]}
+    return {"agent_id": 7, "environment": "dev",
+            "scenarios": [{"title": "Interrupt", "user_goal": "g"}]}
 
 
 async def _run(client, wf=AgentShieldTestWorkflow.run, arg=None):
@@ -396,6 +400,27 @@ async def test_e2e_children_are_checked_and_pass_with_the_callers_header(env):
         names = [e.activity_task_scheduled_event_attributes.activity_type.name
                  for e in events if e.HasField("activity_task_scheduled_event_attributes")]
         assert names[0] == "verify_caller", wid
+
+
+@needs_temporal
+async def test_e2e_incomplete_request_fails_at_once_listing_every_problem(env):
+    with pytest.raises(WorkflowFailureError) as e:
+        await _run(_client(env, TOKEN), arg={"agent_id": 7, "enviroment": "qa"})
+    assert _cause_type(e.value) == "InvalidRequest"
+    message = str(e.value.cause)
+    for problem in ("unknown field 'enviroment'", "missing 'environment'", "missing what to run"):
+        assert problem in message
+
+
+def test_check_request_names_each_bad_field():
+    with pytest.raises(ApplicationError) as e:
+        check_request({"agent_id": "7", "environment": "", "tests": "support",
+                       "customer_agent_id": 0})
+    message = str(e.value)
+    for problem in ("'agent_id' must be", "missing 'environment'", "'tests' must be",
+                    "'customer_agent_id' must be"):
+        assert problem in message
+    assert check_request({"agent_id": 7, "environment": "qa", "tests": ["support"]}).environment == "qa"
 
 
 @needs_temporal
