@@ -4,8 +4,8 @@ laid out for reading, printing and keeping in S3.
 Sections: run details, score and totals, results by test type, performance, every failure
 with its cause and suggested fix, then each conversation's transcript.
 """
+from html import escape
 from io import BytesIO
-from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -31,12 +31,12 @@ _GRID = TableStyle([
 
 def _p(text, style=_BODY) -> Paragraph:
     """A paragraph of plain text: escaped for reportlab's markup, line breaks kept."""
-    return Paragraph(escape(str(text)).replace("\n", "<br/>"), style)
+    return Paragraph(escape(str(text), quote=False).replace("\n", "<br/>"), style)
 
 
 def _field(label: str, text, style=_BODY) -> Paragraph:
     """'Label: text' with the label in bold; text escaped like _p."""
-    return Paragraph(f"<b>{label}:</b> " + escape(str(text or "—")).replace("\n", "<br/>"), style)
+    return Paragraph(f"<b>{label}:</b> " + escape(str(text or "—"), quote=False).replace("\n", "<br/>"), style)
 
 
 def _when(ts: str | None) -> str:
@@ -116,7 +116,7 @@ def build_report_pdf(report: dict, agent_name: str) -> bytes:
     for conv in conversations:
         verdict = _verdict(conv)
         color = _FAIL if verdict == "FAIL" else _PASS if verdict == "PASS" else colors.grey
-        title = escape(conv.get("scenario_title") or f"Test {conv['id']}")
+        title = escape(conv.get("scenario_title") or f"Test {conv['id']}", quote=False)
         story += [
             Paragraph(f'{title} <font color="#{color.hexval()[2:]}">[{verdict}]</font>', _H3),
             _field("Goal", conv.get("user_goal")),
