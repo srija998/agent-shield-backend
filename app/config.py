@@ -214,6 +214,18 @@ CALL_JUDGE_TRACE_MAX_CHARS: int = env_int("CALL_JUDGE_TRACE_MAX_CHARS", 8000)
 # Most characters of docs kept per agent (matches the UI's knowledge upload limit).
 AGENT_KNOWLEDGE_MAX_CHARS: int = env_int("AGENT_KNOWLEDGE_MAX_CHARS", 60000)
 
+# --- Report storage (S3 / MinIO) ---------------------------------------------
+# Each finished run's report is saved as a PDF at
+#   <S3_BUCKET>/<run's environment>/<S3_APP_PREFIX>/reports/run-<id>.pdf
+# S3_BUCKET empty (the default) = reports are not saved as files.
+# S3_ENDPOINT_URL empty = real AWS S3; set it for MinIO locally (http://localhost:9000).
+# Credentials are NOT read here: boto3 finds them itself — AWS_ACCESS_KEY_ID /
+# AWS_SECRET_ACCESS_KEY when set (local MinIO), otherwise the IAM role of the pod/instance.
+S3_BUCKET: str = os.getenv("S3_BUCKET", "").strip()
+S3_ENDPOINT_URL: str = os.getenv("S3_ENDPOINT_URL", "").strip()
+S3_REGION: str = os.getenv("AWS_REGION", "us-east-1").strip()
+S3_APP_PREFIX: str = os.getenv("S3_APP_PREFIX", "agent-shield").strip().strip("/")
+
 # --- Flow-based testing ------------------------------------------------------
 FLOW_DEFAULT_MAX_SCENARIOS: int = env_int("FLOW_DEFAULT_MAX_SCENARIOS", 20)
 FLOW_HARD_MAX_SCENARIOS: int = env_int("FLOW_HARD_MAX_SCENARIOS", 50)

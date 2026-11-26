@@ -7,6 +7,7 @@
 
 volumes:
   pgdata:
+  miniodata:
 
 networks:
   agentshield-net:
@@ -36,6 +37,39 @@ services:
     ports:
       - "7233:7233"
       - "8233:8233"
+    networks:
+      - agentshield-net
+
+  # MinIO: local stand-in for S3, where run reports (PDF) are saved. Deployed, the app
+  # uses real S3 instead (S3_ENDPOINT_URL empty, IAM role). Local-only credentials.
+  # MinIO no longer publishes its own images on Docker Hub, so these are Chainguard's
+  # builds of it. Without Docker for the rest (run_all.sh), start just these two with
+  # `docker compose up -d minio minio-init` (needs docker/.env, from docker/.env.example).
+  # Console: http://localhost:9001 (minioadmin / minioadmin).
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - miniodata:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    networks:
+      - agentshield-net
+
+  # One-shot: creates the local bucket (stands in for the tenant bucket), then exits.
+  # Retries until MinIO accepts connections.
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest
+    command: ["mb", "--ignore-existing", "local/agentshield-local"]
+    environment:
+      MC_HOST_local: http://minioadmin:minioadmin@minio:9000
+    depends_on:
+      - minio
+    restart: on-failure
     networks:
       - agentshield-net
 
@@ -81,6 +115,8 @@ services:
         condition: service_completed_successfully
       temporal:
         condition: service_started
+      minio-init:
+        condition: service_completed_successfully
     networks:
       - agentshield-net
 

@@ -11,6 +11,8 @@ pyyaml
 temporalio
 websockets
 twilio
+# Run reports saved as PDF files in S3 (MinIO locally) — app/core/storage.py.
+boto3
 # Hides patient details in imported real calls before they are judged or stored
 # (app/core/redact.py). The small spaCy English model is pinned so Docker gets it too.
 presidio-analyzer
