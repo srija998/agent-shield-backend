@@ -7,6 +7,7 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
 from app import auth, db
+from app.core import storage
 from app.core.activities import create_test_batch
 from app.db_migrations import upgrade_to_head
 from app.main import app
@@ -73,6 +74,20 @@ def test_tenant_never_sees_another_tenants_data(world, client):
     # A new agent lands in the caller's tenant.
     new = client.post("/agents", headers=h, json={"name": "A2", "endpoint_url": "https://a2.test"}).json()
     assert db.get_agent(new["agent_id"])["tenant_id"] == world["a"]
+
+
+def test_pdf_report_downloads_only_inside_the_tenant(world, client, monkeypatch):
+    monkeypatch.setattr(storage, "enabled", lambda: True)
+    monkeypatch.setattr(storage, "download_report", lambda key: b"%PDF-" + key.encode())
+    run_a, run_b = db.insert_run(world["agent_a"]), db.insert_run(world["agent_b"])
+    for run_id in (run_a, run_b):
+        db.update_run(run_id, report_pdf_key=f"dev/agent-shield/reports/run-{run_id}.pdf")
+    h = _bearer(world["asha"])
+
+    own = client.get(f"/runs/{run_a}/report.pdf", headers=h)
+    assert own.status_code == 200 and own.headers["content-type"] == "application/pdf"
+    assert own.content == f"%PDF-dev/agent-shield/reports/run-{run_a}.pdf".encode()
+    assert client.get(f"/runs/{run_b}/report.pdf", headers=h).status_code == 404
 
 
 def test_revoked_and_expired_tokens_are_refused(world, client):

@@ -7,12 +7,16 @@ at MinIO, and boto3's own credential chain picks access keys (local) or the IAM 
 Keys follow `<environment>/<S3_APP_PREFIX>/reports/run-<id>.pdf` inside S3_BUCKET, where
 the environment is the run's (a test of Maya's qa lands under `qa/`).
 """
+import logging
 from functools import lru_cache
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import S3_APP_PREFIX, S3_BUCKET, S3_ENDPOINT_URL, S3_REGION
+
+log = logging.getLogger(__name__)
 
 
 def enabled() -> bool:
@@ -47,6 +51,10 @@ def upload_report(environment: str, run_id: int, pdf: bytes) -> str:
     return key
 
 
-def download_report(key: str) -> bytes:
-    """The saved PDF at `key` (raises botocore's ClientError when it is missing)."""
-    return _client().get_object(Bucket=S3_BUCKET, Key=key)["Body"].read()
+def download_report(key: str) -> bytes | None:
+    """The saved PDF at `key`, or None when it is missing or storage cannot be read."""
+    try:
+        return _client().get_object(Bucket=S3_BUCKET, Key=key)["Body"].read()
+    except (BotoCoreError, ClientError) as e:
+        log.warning("could not read %s from bucket %s: %s", key, S3_BUCKET, e)
+        return None

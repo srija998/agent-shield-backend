@@ -5,7 +5,7 @@ request, write the run rows so the client immediately has ids to poll, and submi
 RunGroupWorkflow. They never wait for a run — progress is read back from PostgreSQL by
 GET /runs/group/{id}, which is why none of this is visible to the frontend.
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from app.config import TEMPORAL_TASK_QUEUE
@@ -20,6 +20,7 @@ from app.core.launch import (
 )
 from app.access import current_tenant
 from app.environment import current_environment
+from app.core import storage
 from app.core.report import report_payload
 from app.temporal.client import get_client
 from app.temporal.workflows import AgentTestInput, RunGroupInput, RunGroupWorkflow
@@ -314,3 +315,19 @@ def get_report(run_id: int) -> dict:
     if run is None:
         raise HTTPException(status_code=404, detail=f"run {run_id} not found")
     return report_payload(dict(run))
+
+
+@router.get("/{run_id}/report.pdf")
+def get_report_pdf(run_id: int) -> Response:
+    """The run's report as the PDF saved in object storage when the run finished."""
+    run = get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"run {run_id} not found")
+    key = run.get("report_pdf_key")
+    pdf = storage.download_report(key) if key and storage.enabled() else None
+    if pdf is None:
+        raise HTTPException(status_code=404, detail=f"no PDF report saved for run {run_id}")
+    return Response(
+        content=pdf, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="agentshield-run-{run_id}.pdf"'},
+    )

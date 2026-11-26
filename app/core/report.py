@@ -54,6 +54,8 @@ def report_payload(run: dict) -> dict:
         "environment": run.get("environment") or "dev",
         # Recorded real calls imported from a call source, personal details hidden.
         "imported": run.get("source") == "imported",
+        # A PDF of this report is saved in object storage (GET /runs/{id}/report.pdf).
+        "pdf_saved": bool(run.get("report_pdf_key")),
     }
 
 
