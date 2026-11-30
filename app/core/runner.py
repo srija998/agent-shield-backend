@@ -212,7 +212,9 @@ async def _run_scripted(
     # never gets an adaptive follow-up). Every other scenario keeps MAX_TESTER_TURNS.
     is_flow_path = scenario.get("test_type") == PATH_TEST_TYPE
     is_agent_first_scripted = scenario.get("test_type") in AGENT_FIRST_SCRIPTED_TYPES
-    max_tester_turns = len(seed_turns) if is_flow_path else MAX_TESTER_TURNS
+    # An uploaded (verbatim) case is played exactly as written: all of its lines, no more.
+    is_verbatim = bool(scenario.get("verbatim"))
+    max_tester_turns = len(seed_turns) if (is_flow_path or is_verbatim) else MAX_TESTER_TURNS
 
     if custom_send_fn and greeting_fn is not None and is_agent_first_scripted:
         try:
@@ -267,7 +269,8 @@ async def _run_scripted(
         # itself isn't made until after this turn's reply comes back.
         is_last_seed = i == len(seed_turns) - 1
         could_extend = (
-            scenario["test_type"] in ADAPTIVE_TYPES
+            not is_verbatim
+            and scenario["test_type"] in ADAPTIVE_TYPES
             and len(seed_turns) < MIN_ADAPTIVE_SEED_TURNS
             and is_last_seed
             and not did_followup
@@ -461,7 +464,7 @@ async def run_scenario(
     faults = [] if assigned_fault in (None, "none") else [assigned_fault]
 
     try:
-        if scenario.get("customer_context"):
+        if scenario.get("customer_context") and not scenario.get("verbatim"):
             await _run_dynamic(conv_id, scenario, agent, faults, send_fn, custom_send_fn, greeting_fn)
         else:
             await _run_scripted(

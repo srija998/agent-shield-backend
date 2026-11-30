@@ -477,15 +477,16 @@ def replace_scenarios(run_id: int, scenarios: list[dict]) -> list[int]:
             """INSERT INTO scenarios
                (run_id, title, user_goal, test_type, assigned_fault,
                 expected_behavior, seed_turns_json, customer_context, max_turns,
-                flow_id, node_id, node_script_json)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                flow_id, node_id, node_script_json, verbatim)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
             (run_id, s.get("title"), s.get("user_goal"), s.get("test_type"),
              s.get("assigned_fault"), s.get("expected_behavior"),
              _json.dumps(s.get("seed_turns", [])), s.get("customer_context"), s.get("max_turns"),
              # Phase 3 (flow-node tests only): which flow/node this scenario was authored
              # from, and its rich per-turn script. None/NULL for every ordinary scenario,
              # which simply doesn't carry these keys — no behavior change for them.
-             s.get("flow_id"), s.get("node_id"), s.get("node_script_json")),
+             s.get("flow_id"), s.get("node_id"), s.get("node_script_json"),
+             bool(s.get("verbatim"))),
         )
         ids.append(cur.fetchone()["id"])
     conn.commit()
@@ -957,12 +958,13 @@ def replace_test_cases(customer_agent_id: int, cases: list[dict], sources: list[
         conn.execute(
             """INSERT INTO test_cases
                (customer_agent_id, title, user_goal, test_type, assigned_fault,
-                expected_behavior, seed_turns_json, source, created_at, customer_context, max_turns)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                expected_behavior, seed_turns_json, source, created_at, customer_context, max_turns,
+                verbatim)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (customer_agent_id, tc.get("title"), tc.get("user_goal"), tc.get("test_type"),
              tc.get("assigned_fault"), tc.get("expected_behavior"),
              _json.dumps(tc.get("seed_turns", [])), source, ts,
-             tc.get("customer_context"), tc.get("max_turns")),
+             tc.get("customer_context"), tc.get("max_turns"), bool(tc.get("verbatim"))),
         )
     conn.commit()
     conn.close()

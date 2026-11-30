@@ -201,6 +201,10 @@ def _ensure_press_turn(s: dict) -> dict:
     return {**s, "seed_turns": turns}
 
 
+# The most lines one uploaded (verbatim) test case may hold. Generated cases keep 5.
+MAX_VERBATIM_TURNS = 30
+
+
 def _normalize(s: dict) -> Optional[dict]:
     """Coerce a raw scenario into the canonical shape; drop if unusable."""
     try:
@@ -220,12 +224,22 @@ def _normalize(s: dict) -> Optional[dict]:
                     norm_turns.append(str(c))
             elif isinstance(t, str):
                 norm_turns.append(t)
-        norm_turns = norm_turns[:5] or ["Hello, I need some help."]
+        # An uploaded case (verbatim) is played word for word, so its lines are kept as
+        # written — every one, up to MAX_VERBATIM_TURNS — and it is never padded.
+        verbatim = s.get("verbatim") is True
+        if verbatim:
+            norm_turns = [t.strip() for t in norm_turns if t.strip()][:MAX_VERBATIM_TURNS]
+            if not norm_turns:
+                return None
+        else:
+            norm_turns = norm_turns[:5] or ["Hello, I need some help."]
         # customer_context: who the SIMULATED USER/CUSTOMER calling the agent is and how
         # they behave — never the voice agent's own behavior. "persona" accepted as a
         # fallback input key only (an older raw scenario dict, or a client that hasn't
         # updated yet); always normalized to customer_context from here on.
         customer_context = str(s.get("customer_context") or s.get("persona") or "").strip()[:1000]
+        if verbatim:
+            customer_context = ""  # never hand an uploaded case to the AI Caller
         max_turns_raw = s.get("max_turns")
         try:
             max_turns = int(max_turns_raw) if max_turns_raw not in (None, "") else None
@@ -246,6 +260,8 @@ def _normalize(s: dict) -> Optional[dict]:
             # completely unchanged.
             "customer_context": customer_context,
             "max_turns": max_turns,
+            # True only for an uploaded case: app.core.runner plays exactly seed_turns.
+            "verbatim": verbatim,
         }
     except Exception:
         return None

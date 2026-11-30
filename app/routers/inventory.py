@@ -129,6 +129,7 @@ def get_stored_test_cases(
             "expected_behavior": row["expected_behavior"],
             "seed_turns": seed_turns,
             "source": row["source"] or "ai",
+            "verbatim": bool(row.get("verbatim")),
         })
 
     return {

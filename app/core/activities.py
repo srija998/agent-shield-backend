@@ -480,6 +480,7 @@ def load_replay_context(conversation_id: int) -> dict | None:
             # Without these a dynamic (AI-Caller) scenario would replay as a scripted one.
             "customer_context": s.get("customer_context") or "",
             "max_turns": s.get("max_turns"),
+            "verbatim": bool(s.get("verbatim")),
             **_replay_call_variables(s.get("node_script_json")),
         },
         "agent": dict(agent_row),

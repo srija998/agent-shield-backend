@@ -75,6 +75,9 @@ Black box only — never imports agent code. An agent is an `agents` row:
   plays the agent from its `system_prompt` (`app/core/mock_agent.py`).
 - Scenario play (`app/core/runner.py`): **scripted** (seed turns in order) when
   `customer_context` is empty, **dynamic** (AI Caller, `app/core/ai_caller.py`) when set.
+  An uploaded suite (dashboard "Upload your test suite", JSON/CSV → `verbatim: true`,
+  `source: "upload"`) is always scripted and plays every seed turn exactly as written
+  (up to 30): no AI Caller, no adaptive follow-up, no `MAX_TESTER_TURNS` cut.
 
 ## Flow-based testing
 Upload a flow (JSON/YAML) → `app/core/flow_parser.py` (LLM fallback
