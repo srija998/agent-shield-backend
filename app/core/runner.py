@@ -216,7 +216,9 @@ async def _run_scripted(
     is_verbatim = bool(scenario.get("verbatim"))
     max_tester_turns = len(seed_turns) if (is_flow_path or is_verbatim) else MAX_TESTER_TURNS
 
-    if custom_send_fn and greeting_fn is not None and is_agent_first_scripted:
+    # An uploaded (verbatim) case also waits for a voice agent's opening greeting, so its
+    # first line answers that greeting — but its lines are never rephrased (see below).
+    if custom_send_fn and greeting_fn is not None and (is_agent_first_scripted or is_verbatim):
         try:
             greeting = await greeting_fn(agent, conv_id)
         except Exception as e:
@@ -237,7 +239,7 @@ async def _run_scripted(
             # A flow scenario whose agent ended the call in its greeting sends nothing:
             # the transcript is just the greeting, and teardown/Judge run as usual.
             if (
-                is_flow_path
+                (is_flow_path or is_verbatim)
                 and session_ended_fn is not None
                 and session_ended_fn(agent, conv_id, None)
             ):
@@ -296,7 +298,7 @@ async def _run_scripted(
         # session had died, this one failed attempt (with its error) is kept and nothing
         # more is sent. Every other scenario continues exactly as before.
         if (
-            is_flow_path
+            (is_flow_path or is_verbatim)
             and session_ended_fn is not None
             and session_ended_fn(agent, conv_id, trace)
         ):

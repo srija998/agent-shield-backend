@@ -121,3 +121,43 @@ def test_reviewed_suite_keeps_the_upload_source():
     reviewed, sources = normalize_reviewed([{"seed_turns": ["a"], "verbatim": True, "source": "upload"}])
     assert reviewed[0]["verbatim"] is True
     assert sources == ["upload"]
+
+
+# --- a voice agent that speaks first (e.g. Maya over native_ws) ----------------------
+async def _greeting(agent, session_key):
+    return "Hello, this is Maya calling about your yearly Medi-Cal renewal. Do you have a couple of minutes?"
+
+
+async def _play_voice(scenario: dict, ended_after: int | None = None, greeting=_greeting) -> tuple[_Agent, list]:
+    agent = _Agent()
+
+    def session_ended(a, key, trace):
+        return ended_after is not None and len(agent.sent) >= ended_after
+
+    await runner.run_scenario(
+        run_id=1, scenario={"_id": 1, "test_type": "support", "verbatim": True, **scenario},
+        agent={"voice_protocol": "native_ws"}, send_fn=agent,
+        greeting_fn=greeting, session_ended_fn=session_ended,
+    )
+    return agent
+
+
+async def test_opening_greeting_comes_first_and_lines_are_not_rephrased(fake_db):
+    agent = await _play_voice({"seed_turns": ["Yes, I do.", "Speaking."]})
+    assert agent.sent == ["Yes, I do.", "Speaking."]  # the no_llm fixture forbids rephrasing
+    assert [m["role"] for m in fake_db.messages] == ["agent", "tester", "agent", "tester", "agent"]
+    assert fake_db.messages[0]["content"].startswith("Hello, this is Maya")
+
+
+async def test_stops_sending_once_the_agent_ends_the_call(fake_db):
+    agent = await _play_voice({"seed_turns": ["No, not now.", "No thanks.", "Bye."]}, ended_after=1)
+    assert agent.sent == ["No, not now."]
+
+
+async def test_without_a_greeting_the_first_line_opens_the_call(fake_db):
+    async def no_greeting(agent, key):
+        return None
+
+    agent = await _play_voice({"seed_turns": ["Hi", "Bye"]}, greeting=no_greeting)
+    assert agent.sent == ["Hi", "Bye"]
+    assert fake_db.messages[0]["role"] == "tester"
