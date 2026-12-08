@@ -158,3 +158,42 @@ async def test_a_flow_first_judgement_still_fails_a_low_accuracy_score(monkeypat
     _capture(monkeypatch, accuracy=0.2)
     result = await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
     assert result["verdict"] == "fail" and result["fail_category"] == "accuracy"
+
+
+# --- Phase 3: a voice agent is judged as a phone call ----------------------------------
+VOICE_AGENT = {**AGENT, "modality": "voice", "voice_protocol": "native_ws"}
+
+
+async def test_a_voice_agent_gets_the_voice_call_rules(monkeypatch):
+    _fake(monkeypatch, agent=VOICE_AGENT)
+    _scenario(monkeypatch)
+    calls = _capture(monkeypatch)
+    await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    system = calls[0]["system"]
+    assert system.endswith(judge.VOICE_CALL_RULES)
+    assert judge.FLOW_REFERENCE_RULES in system          # with a flow, both apply
+    assert "refusing to share or act on personal details until it is verified" in system
+
+
+async def test_a_voice_agent_without_a_flow_still_gets_the_voice_rules(monkeypatch):
+    _fake(monkeypatch, agent=VOICE_AGENT, flow=None)
+    _scenario(monkeypatch)
+    calls = _capture(monkeypatch)
+    await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    assert calls[0]["system"] == judge.SYSTEM_PROMPT + judge.VOICE_CALL_RULES
+
+
+async def test_a_real_voice_call_gets_both_real_call_and_voice_rules(monkeypatch):
+    _fake(monkeypatch, source="imported", agent=VOICE_AGENT)
+    _scenario(monkeypatch)
+    calls = _capture(monkeypatch)
+    await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    assert calls[0]["system"] == judge.SYSTEM_PROMPT + judge.REAL_CALL_RULES + judge.VOICE_CALL_RULES
+
+
+async def test_a_chat_agent_never_gets_the_voice_rules(monkeypatch):
+    _fake(monkeypatch, agent={**AGENT, "modality": "chat"})
+    _scenario(monkeypatch)
+    calls = _capture(monkeypatch)
+    await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    assert judge.VOICE_CALL_RULES not in calls[0]["system"]
