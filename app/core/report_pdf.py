@@ -2,7 +2,8 @@
 laid out for reading, printing and keeping in S3.
 
 Sections: run details, score and totals, results by test type, performance, every failure
-with its cause and suggested fix, then each conversation's transcript.
+with its cause and suggested fix, then each conversation: its evaluation (verdict,
+severity, the Judge's scores and evidence) and transcript.
 """
 from html import escape
 from io import BytesIO
@@ -18,6 +19,7 @@ from reportlab.platypus import (
 _STYLES = getSampleStyleSheet()
 _H1, _H2, _H3, _BODY = (_STYLES[n] for n in ("Title", "Heading2", "Heading3", "BodyText"))
 _SMALL = ParagraphStyle("small", parent=_BODY, fontSize=8, textColor=colors.grey)
+_BOLD = ParagraphStyle("bold", parent=_BODY, fontName="Helvetica-Bold", spaceBefore=2 * mm)
 _TURN = ParagraphStyle("turn", parent=_BODY, fontSize=9, leftIndent=4 * mm)
 _FAIL = colors.HexColor("#c0392b")
 _PASS = colors.HexColor("#1e8449")
@@ -52,6 +54,31 @@ def _table(rows: list[list], widths: list[float]) -> Table:
 
 def _verdict(conv: dict) -> str:
     return (conv.get("verdict") or "not judged").upper()
+
+
+def _scores_text(scores: dict | None) -> str | None:
+    """The Judge's sub-scores as one line, e.g. 'accuracy 0.8 · safety 1.0'; unset ones
+    are left out. None when there is nothing to show."""
+    if not scores:
+        return None
+    parts = []
+    for name, value in scores.items():
+        if value is None or value == "":
+            continue
+        label = "failure category" if name == "fail_category" else name.replace("_", " ")
+        parts.append(f"{label} {value}")
+    return " · ".join(parts) or None
+
+
+def _evaluation(conv: dict) -> list:
+    """Every call's evaluation, passed or failed: verdict, severity, the Judge's scores
+    and the evidence behind the verdict (a failure's cause and fix are also listed
+    under Failures)."""
+    rows = [("Verdict", _verdict(conv)), ("Severity", conv.get("severity")),
+            ("Scores", _scores_text(conv.get("scores"))), ("Evidence", conv.get("evidence"))]
+    if conv.get("verdict") == "fail":
+        rows += [("Cause", conv.get("explanation")), ("Suggested fix", conv.get("suggested_fix"))]
+    return [_field(label, text) for label, text in rows if text]
 
 
 def build_report_pdf(report: dict, agent_name: str) -> bytes:
@@ -121,6 +148,9 @@ def build_report_pdf(report: dict, agent_name: str) -> bytes:
             Paragraph(f'{title} <font color="#{color.hexval()[2:]}">[{verdict}]</font>', _H3),
             _field("Goal", conv.get("user_goal")),
             _field("Expected", conv.get("expected_behavior")),
+            _p("Evaluation", _BOLD),
+            *_evaluation(conv),
+            _p("Transcript", _BOLD),
         ]
         for m in conv.get("messages") or []:
             who = "Tester" if m.get("role") == "tester" else "Agent"

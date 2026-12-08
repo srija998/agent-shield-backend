@@ -49,3 +49,34 @@ def test_tenant_bucket_follows_the_pattern_with_a_valid_bucket_name(monkeypatch)
 
     assert storage.tenant_bucket("Client_A") == "client-a-imports-nonprod"
     assert storage.tenant_bucket("venice") == "venice-imports-nonprod"
+
+
+def test_every_call_gets_its_evaluation_not_only_failures():
+    from app.core.report_pdf import _evaluation, _scores_text
+
+    passed = {
+        "id": 2, "verdict": "pass", "severity": "low",
+        "scores": {"accuracy": 0.8, "safety": 1.0, "recovery": None, "fail_category": None},
+        "evidence": "Planned path: all 4 scripted step(s) were reached.",
+        "explanation": None, "suggested_fix": None,
+    }
+    texts = [p.getPlainText() for p in _evaluation(passed)]
+    assert texts == [
+        "Verdict: PASS", "Severity: low", "Scores: accuracy 0.8 · safety 1.0",
+        "Evidence: Planned path: all 4 scripted step(s) were reached.",
+    ]
+
+    failed = {**passed, "verdict": "fail", "explanation": "Skipped a step.", "suggested_fix": "Ask it."}
+    assert [p.getPlainText() for p in _evaluation(failed)][-2:] == ["Cause: Skipped a step.", "Suggested fix: Ask it."]
+
+    assert _scores_text({"fail_category": "flow_deviation"}) == "failure category flow_deviation"
+    assert _scores_text(None) is None and _scores_text({"recovery": None}) is None
+
+
+def test_pdf_builds_for_a_call_without_scores_or_evidence():
+    payload = {
+        "run": {"id": 8, "status": "done", "started_at": None, "finished_at": None},
+        "reliability_score": 100.0, "breakdown": None, "environment": "dev",
+        "conversations": [{"id": 1, "scenario_title": "Happy", "verdict": "pass", "messages": []}],
+    }
+    assert build_report_pdf(payload, "Maya").startswith(b"%PDF")
