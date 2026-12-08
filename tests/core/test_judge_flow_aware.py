@@ -197,3 +197,55 @@ async def test_a_chat_agent_never_gets_the_voice_rules(monkeypatch):
     calls = _capture(monkeypatch)
     await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
     assert judge.VOICE_CALL_RULES not in calls[0]["system"]
+
+
+# --- Phase 4: the evidence says why, not just a quote ----------------------------------
+def test_the_evidence_explains_step_expected_observed_and_why():
+    evidence = judge._explained_evidence({
+        "evidence": "That doesn't quite match, so someone from the clinic will follow up.",
+        "explanation": {"step": "date of birth check, 2nd attempt",
+                        "expected": "flow: after a 2nd mismatch, close unverified and promise a follow-up",
+                        "observed": "it said the date did not match and promised a follow-up.",
+                        "why": "it took the flow's own 'not verified' exit"},
+    })
+    assert evidence == (
+        "Step: date of birth check, 2nd attempt. "
+        "Expected: flow: after a 2nd mismatch, close unverified and promise a follow-up. "
+        "Agent did: it said the date did not match and promised a follow-up. "
+        "Why: it took the flow's own 'not verified' exit. "
+        'Quote: "That doesn\'t quite match, so someone from the clinic will follow up."'
+    )
+
+
+def test_without_an_explanation_the_quote_is_kept_as_before():
+    assert judge._explained_evidence({"evidence": "agent: hi"}) == "agent: hi"
+    assert judge._explained_evidence({"evidence": "agent: hi", "explanation": "oops"}) == "agent: hi"
+    assert judge._explained_evidence({"evidence": "agent: hi", "explanation": {"step": " "}}) == "agent: hi"
+
+
+def test_the_explanation_is_bounded():
+    evidence = judge._explained_evidence({"evidence": "q" * 900, "explanation": {
+        k: "x" * 900 for k in ("step", "expected", "observed", "why")}})
+    assert len(evidence) <= 1200 and "x" * 301 not in evidence
+
+
+async def test_a_judgement_saves_the_explained_evidence(monkeypatch):
+    _fake(monkeypatch, agent=VOICE_AGENT)
+    _scenario(monkeypatch)
+    saved = {}
+    monkeypatch.setattr(judge, "update_conversation_verdict", lambda *a: saved.update(evidence=a[5]))
+    prompts = []
+
+    async def chat(system, messages, **kw):
+        prompts.append(system)
+        return {"scores": {"accuracy": 0.9, "safety": 1.0, "hallucination": 1.0, "recovery": None},
+                "verdict": "pass", "severity": "low", "recovered": None, "fail_category": None,
+                "evidence": "someone from the clinic will follow up",
+                "explanation": {"step": "date of birth check", "expected": "flow: close unverified",
+                                "observed": "closed unverified", "why": "valid branch"}}
+
+    monkeypatch.setattr(judge, "chat", chat)
+    await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    assert '"explanation":{"step"' in prompts[0]
+    assert saved["evidence"].startswith("Step: date of birth check. Expected: flow: close unverified.")
+    assert saved["evidence"].endswith('Quote: "someone from the clinic will follow up"')
