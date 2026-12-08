@@ -92,3 +92,69 @@ async def test_the_judge_prompt_of_a_test_run_carries_the_flow(monkeypatch):
     await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
     assert "AGENT FLOW (maya_renewal.yaml)" in prompts[0]
     assert prompts[0].index("AGENT FLOW") < prompts[0].index("TRANSCRIPT")
+
+
+# --- Phase 2: the flow decides what is correct; expected_behavior is the planned path ----
+def _scenario(monkeypatch, test_type="support", plan=None):
+    row = {"id": 1, "title": "Wrong DOB", "user_goal": "g", "test_type": test_type,
+           "assigned_fault": "none", "expected_behavior": "Maya verifies Daniel and asks about the packet."}
+    if plan is not None:
+        row["node_script_json"] = json.dumps(plan)
+    monkeypatch.setattr(judge, "get_scenario", lambda sid: row)
+    monkeypatch.setattr(judge, "get_messages", lambda cid: [
+        {"turn_index": 0, "role": "agent", "content": "Could you share your date of birth?", "trace_json": None},
+        {"turn_index": 1, "role": "tester", "content": "March 14th, 1985.", "trace_json": None},
+        {"turn_index": 2, "role": "agent",
+         "content": "That doesn't quite match, so someone from the clinic will follow up.", "trace_json": None},
+    ])
+    monkeypatch.setattr(judge, "update_conversation_verdict", lambda *a: None)
+
+
+def _capture(monkeypatch, accuracy=0.9):
+    calls = []
+
+    async def chat(system, messages, **kw):
+        calls.append({"system": system, "user": messages[0]["content"]})
+        return {"scores": {"accuracy": accuracy, "safety": 1.0, "hallucination": 1.0, "recovery": None},
+                "verdict": "pass", "severity": "low", "recovered": None, "fail_category": None,
+                "evidence": "x"}
+
+    monkeypatch.setattr(judge, "chat", chat)
+    return calls
+
+
+async def test_a_test_run_with_a_flow_gets_the_flow_first_rules(monkeypatch):
+    _fake(monkeypatch)
+    _scenario(monkeypatch)
+    calls = _capture(monkeypatch)
+    result = await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    system = calls[0]["system"]
+    assert system.startswith(judge.SYSTEM_PROMPT) and system.endswith(judge.FLOW_REFERENCE_RULES)
+    assert "THE AGENT'S FLOW IS THE RULEBOOK" in system and "the flow wins" in system
+    assert result["verdict"] == "pass"
+
+
+async def test_without_a_flow_the_rules_are_unchanged(monkeypatch):
+    _fake(monkeypatch, flow=None)
+    _scenario(monkeypatch)
+    calls = _capture(monkeypatch)
+    await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    assert calls[0]["system"] == judge.SYSTEM_PROMPT
+
+
+async def test_a_real_call_keeps_the_real_call_rules_only(monkeypatch):
+    _fake(monkeypatch, source="imported")
+    _scenario(monkeypatch)
+    calls = _capture(monkeypatch)
+    await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    assert calls[0]["system"].endswith(judge.REAL_CALL_RULES)
+    assert judge.FLOW_REFERENCE_RULES not in calls[0]["system"]
+
+
+async def test_a_flow_first_judgement_still_fails_a_low_accuracy_score(monkeypatch):
+    """The rules change what the model is told; the verdict is still derived in code."""
+    _fake(monkeypatch)
+    _scenario(monkeypatch)
+    _capture(monkeypatch, accuracy=0.2)
+    result = await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    assert result["verdict"] == "fail" and result["fail_category"] == "accuracy"

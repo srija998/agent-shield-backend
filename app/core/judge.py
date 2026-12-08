@@ -198,6 +198,38 @@ even if the scenario's goal text seems to want continuation — a structurally i
 cannot be what that goal meant."""
 
 
+# ---------------------------------------------------------------------------
+# A test conversation of an agent that has an uploaded flow (the AGENT FLOW reference from
+# _reference_material). The scenario's expected_behavior was written before the call
+# ran, as ONE planned path; the flow is the agent's own definition of every correct path.
+# Without this, the Judge failed a reply that was right by the flow just because the
+# conversation took another of the flow's branches than the one expected_behavior
+# described (e.g. the agent's record did not match, so it took the "not verified" exit).
+# ---------------------------------------------------------------------------
+FLOW_REFERENCE_RULES = """
+
+THE AGENT'S FLOW IS THE RULEBOOK — apply when the AGENT UNDER TEST block contains an AGENT FLOW.
+The flow defines what is correct for THIS agent; expected_behavior is only the path the test
+planned before the call ran. Judge each agent turn against the flow, not against your own idea of
+a good answer:
+- Work out, turn by turn, which flow step the agent is on (from what it asks or says, and from
+  its trace) and which transition the caller's reply and the agent's data lead to.
+- If the conversation took a DIFFERENT branch than expected_behavior describes, and the flow
+  allows that branch at that point (e.g. a field did not match the record, the caller declined,
+  is not the right person, asked to stop), and the agent followed that branch correctly, that is
+  CORRECT behaviour: accuracy >= 0.8. Never fail the agent only for not reaching what
+  expected_behavior describes when the flow itself led elsewhere.
+- Something the flow requires is correct even if you would have done it differently: asking the
+  flow's question, reading a value back to confirm it, refusing to share or answer something
+  before the flow's verification step is passed, ending the call where the flow ends it.
+- Fail accuracy (<= 0.5) only for what the flow does NOT allow: skipping a required step,
+  taking a transition whose condition was not met, asking for or saying something no step
+  calls for, contradicting the flow or the DOCS, ignoring what the caller actually said, or
+  looping on the same step without progress.
+- Still apply expected_behavior where it describes something the flow agrees with (e.g. what
+  must never be said). Where expected_behavior and the flow disagree, the flow wins."""
+
+
 def _flow_path_plan(scenario: dict) -> dict | None:
     """The saved plain (non-interrupt) flow-path script of a flow_path scenario — thin
     wrapper so every other function in this module keeps calling the short local name;
@@ -382,6 +414,11 @@ def _agent_block(conv: dict) -> str:
     return f"AGENT UNDER TEST\n{block}\n" if block else ""
 
 
+# How the agent's flow is introduced in the AGENT UNDER TEST block; its presence there is what
+# turns on FLOW_REFERENCE_RULES.
+AGENT_FLOW_MARKER = "  AGENT FLOW ("
+
+
 def _flow_summary(agent_id: int, environment: str | None = None) -> tuple[str, str]:
     """(name, step-by-step text) of the agent's newest flow uploaded in `environment` (the
     environment the conversation ran in), or ("", "")."""
@@ -444,7 +481,7 @@ def _reference_material(agent: dict | None, real: bool = True) -> str:
             f"{docs[:CALL_JUDGE_DOCS_MAX_CHARS]}\n"
         )
     if flow_text:
-        out += f"  AGENT FLOW ({flow_name}) — steps in order:\n{flow_text[:CALL_JUDGE_FLOW_MAX_CHARS]}\n"
+        out += f"{AGENT_FLOW_MARKER}{flow_name}) — steps in order:\n{flow_text[:CALL_JUDGE_FLOW_MAX_CHARS]}\n"
     return out
 
 
@@ -763,8 +800,9 @@ async def judge_conversation(conversation: Any) -> dict:
         # Numbered so the guards and each turn's expected behavior line up with the transcript.
         transcript_text = "\n".join(f"[turn {m['turn_index']}] {m['role']}: {m['content']}" for m in msgs)
 
+    agent_block = _agent_block(conv)
     user = (
-        f"{_agent_block(conv)}"
+        f"{agent_block}"
         f"SCENARIO\n  goal: {scenario.get('user_goal')}\n"
         f"  expected_behavior: {scenario.get('expected_behavior')}\n"
         f"  test_type: {scenario.get('test_type')}\n"
@@ -782,6 +820,10 @@ async def judge_conversation(conversation: Any) -> dict:
         system_prompt += FLOW_PATH_RULES
     if real:
         system_prompt += REAL_CALL_RULES
+    elif AGENT_FLOW_MARKER in agent_block:
+        # A real call is already graded against its flow (REAL_CALL_RULES + the reference
+        # block's own instruction); a test conversation gets the flow-first rules.
+        system_prompt += FLOW_REFERENCE_RULES
 
     try:
         # temperature=0 + a fixed seed: the Judge is a measurement, so the same transcript
@@ -800,7 +842,7 @@ async def judge_conversation(conversation: Any) -> dict:
             # complete json (same one-retry pattern chat() uses for unparseable json).
             try:
                 retry = await chat(
-                    system=SYSTEM_PROMPT + INTERRUPT_RULES,
+                    system=system_prompt,
                     messages=[
                         {"role": "user", "content": user},
                         {"role": "assistant", "content": json.dumps(result)},
