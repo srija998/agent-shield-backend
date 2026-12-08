@@ -426,6 +426,17 @@ async def _start_single_scenario_run(
     and flow scenarios so both use the identical execution path. Returns
     (run_id, group_id); raises 503 (and marks the run errored) if Temporal is down.
     """
+    return await _start_scenarios_run(agent_id, customer_agent_id, [scenario], environment)
+
+
+async def _start_scenarios_run(
+    agent_id: int, customer_agent_id: int | None, scenarios: list[dict], environment: str,
+) -> tuple[int, int]:
+    """Submit one or more scenarios as ONE run of the existing RunGroupWorkflow /
+    AgentTestWorkflow, so their calls share a single report (GET /runs/{id}/report).
+    Returns (run_id, group_id); raises 503 (and marks the run errored) if Temporal is
+    down.
+    """
     group_id = insert_run_group(environment)
     run_id = insert_run(agent_id, group_id, customer_agent_id, environment=environment)
 
@@ -436,7 +447,7 @@ async def _start_single_scenario_run(
             RunGroupInput(
                 group_id=group_id,
                 targets=[AgentTestInput(
-                    run_id=run_id, agent_id=agent_id, scenarios=[scenario],
+                    run_id=run_id, agent_id=agent_id, scenarios=scenarios,
                     environment=environment,
                     # The sole run in this batch — it may use the worker's whole share.
                     work_share=WORK_CONCURRENCY,
@@ -1076,6 +1087,105 @@ async def run_flow_scenario(flow_id: int, scenario_id: str) -> dict:
         )
     if row["category"] == INTERRUPT_CATEGORY:
         return await _run_interrupt_scenario(flow_id, scenario_id, row)
+    agent, run_input = _path_run_input(flow, graph, flow_id, scenario_id, row)
+    # Actually running a flow scenario is a meaningful action (same threshold
+    # save_node_test uses) — attach it to the agent's existing customer context, or
+    # create one, so the agent starts showing up in Existing Agent Testing / Existing
+    # Test Cases. Merely uploading/planning a flow never does this on its own.
+    customer_agent_id = _resolve_customer_agent_id(agent["id"], _flow_env(flow))
+    run_id, group_id = await _start_single_scenario_run(
+        agent["id"], customer_agent_id, run_input, _flow_env(flow)
+    )
+    return {"run_id": run_id, "group_id": group_id, "flow_id": flow_id, "scenario_id": scenario_id}
+
+
+class RunScenariosRequest(BaseModel):
+    """Which SAVED scenarios to run together. Omitted / null = every saved scenario."""
+    scenario_ids: list[str] | None = None
+
+
+def _skip_reason(detail) -> str:
+    if isinstance(detail, dict) and detail.get("errors"):
+        return "; ".join(str(e) for e in detail["errors"])
+    return str(detail)
+
+
+@router.post("/flows/{flow_id}/scenarios/run-batch")
+async def run_flow_scenarios(flow_id: int, body: RunScenariosRequest | None = None) -> dict:
+    """Run several SAVED scenarios (the selected ones, or all of them) as ONE run, so
+    every call's evaluation lands in one report (GET /runs/{run_id}/report and
+    /report.pdf). Each scenario is checked exactly as the single-scenario run checks it;
+    one that cannot run (no saved script, outdated script, ...) is skipped and listed
+    in `skipped` with the reason, and the others still run. 409 if none can run.
+
+    `scenarios` maps each scenario id to the title its call has in the report."""
+    body = body or RunScenariosRequest()
+    flow, graph = _load_flow_graph(flow_id)
+    rows = list_flow_scenarios(flow_id)
+
+    if body.scenario_ids is None:
+        chosen = rows
+    else:
+        if not body.scenario_ids:
+            raise HTTPException(status_code=422, detail={"errors": ["select at least one scenario to run"]})
+        by_key = {r["scenario_key"]: r for r in rows}
+        unknown = [i for i in body.scenario_ids if i not in by_key]
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail={"errors": [f"no saved scenario(s) for flow {flow_id}: {', '.join(unknown)} — save them before running"]},
+            )
+        chosen = [by_key[i] for i in dict.fromkeys(body.scenario_ids)]
+    if not chosen:
+        raise HTTPException(status_code=409, detail=f"flow {flow_id} has no saved scenarios — save them before running")
+
+    agent = _flow_agent(flow)
+    runnable: list[tuple[dict, dict]] = []
+    skipped: list[dict] = []
+    for row in chosen:
+        try:
+            if row["category"] == INTERRUPT_CATEGORY:
+                _, _, run_input = _interrupt_run_input(flow_id, row["scenario_key"], row)
+            else:
+                _, run_input = _path_run_input(flow, graph, flow_id, row["scenario_key"], row)
+        except HTTPException as e:
+            skipped.append({"id": row["scenario_key"], "name": row["name"], "reason": _skip_reason(e.detail)})
+            continue
+        runnable.append((row, run_input))
+    if not runnable:
+        raise HTTPException(
+            status_code=409,
+            detail={"errors": ["none of the chosen scenarios can run"], "skipped": skipped},
+        )
+
+    # Scenario names repeat ("Branch Scenario"), and the report identifies a call by its
+    # title — number repeats so every call can be traced back to its scenario.
+    totals: dict[str, int] = {}
+    for _, run_input in runnable:
+        totals[run_input["title"]] = totals.get(run_input["title"], 0) + 1
+    seen: dict[str, int] = {}
+    for _, run_input in runnable:
+        title = run_input["title"]
+        if totals[title] > 1:
+            seen[title] = seen.get(title, 0) + 1
+            run_input["title"] = f"{title} ({seen[title]})"
+
+    customer_agent_id = _resolve_customer_agent_id(agent["id"], _flow_env(flow))
+    run_id, group_id = await _start_scenarios_run(
+        agent["id"], customer_agent_id, [s for _, s in runnable], _flow_env(flow)
+    )
+    return {
+        "run_id": run_id, "group_id": group_id, "flow_id": flow_id,
+        "scenarios": [
+            {"id": row["scenario_key"], "name": row["name"], "title": s["title"]} for row, s in runnable
+        ],
+        "skipped": skipped,
+    }
+
+
+def _path_run_input(flow: dict, graph: dict, flow_id: int, scenario_id: str, row: dict) -> tuple[dict, dict]:
+    """(agent, run scenario) for one SAVED path scenario with its SAVED script, after
+    re-verifying both. Raises HTTPException (409/422) when it cannot run."""
     scenario = _stored_scenario(row)
     if not scenario["turns"] or not scenario["test_goal"]:
         raise HTTPException(
@@ -1099,15 +1209,7 @@ async def run_flow_scenario(flow_id: int, scenario_id: str) -> dict:
         flow_id, scenario_id, scenario["name"], scenario["path"], node_names,
         script["test_goal"], script["turns"],
     )
-    # Actually running a flow scenario is a meaningful action (same threshold
-    # save_node_test uses) — attach it to the agent's existing customer context, or
-    # create one, so the agent starts showing up in Existing Agent Testing / Existing
-    # Test Cases. Merely uploading/planning a flow never does this on its own.
-    customer_agent_id = _resolve_customer_agent_id(agent["id"], _flow_env(flow))
-    run_id, group_id = await _start_single_scenario_run(
-        agent["id"], customer_agent_id, run_input, _flow_env(flow)
-    )
-    return {"run_id": run_id, "group_id": group_id, "flow_id": flow_id, "scenario_id": scenario_id}
+    return agent, run_input
 
 
 # ---------------------------------------------------------------------------
@@ -1167,6 +1269,21 @@ async def _run_interrupt_scenario(flow_id: int, scenario_id: str, row: dict) -> 
     re-planned and the saved script re-validated against that plan; if the flow has
     changed since it was saved, 409 — an outdated script is never run, regenerated or
     repaired."""
+    flow, agent, run_input = _interrupt_run_input(flow_id, scenario_id, row)
+    # Same threshold as run_flow_scenario: actually running the scenario attaches (or
+    # creates) the agent's customer context, so it starts showing up in Existing Agent
+    # Testing / Existing Test Cases.
+    customer_agent_id = _resolve_customer_agent_id(agent["id"], _flow_env(flow))
+    run_id, group_id = await _start_single_scenario_run(
+        agent["id"], customer_agent_id, run_input, _flow_env(flow)
+    )
+    return {"run_id": run_id, "group_id": group_id, "flow_id": flow_id, "scenario_id": scenario_id}
+
+
+def _interrupt_run_input(flow_id: int, scenario_id: str, row: dict) -> tuple[dict, dict, dict]:
+    """(flow, agent, run scenario) for one SAVED interrupt scenario with its SAVED
+    script, re-validated against a fresh plan. Raises HTTPException (409) when it
+    cannot run."""
     try:
         flow, graph, interrupts, item = _interrupt_context(flow_id, scenario_id)
     except HTTPException as e:
@@ -1210,11 +1327,4 @@ async def _run_interrupt_scenario(flow_id: int, scenario_id: str, row: dict) -> 
         flow_id, scenario_id, item["name"], item, node_names,
         script["test_goal"], script["turns"], script["setup"], script["expectations"],
     )
-    # Same threshold as run_flow_scenario: actually running the scenario attaches (or
-    # creates) the agent's customer context, so it starts showing up in Existing Agent
-    # Testing / Existing Test Cases.
-    customer_agent_id = _resolve_customer_agent_id(agent["id"], _flow_env(flow))
-    run_id, group_id = await _start_single_scenario_run(
-        agent["id"], customer_agent_id, run_input, _flow_env(flow)
-    )
-    return {"run_id": run_id, "group_id": group_id, "flow_id": flow_id, "scenario_id": scenario_id}
+    return flow, agent, run_input
