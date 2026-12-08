@@ -483,6 +483,8 @@ def parse_interrupts(raw: dict, step_ids: set[str]) -> tuple[list[dict], list[st
     `outcome`/`target` come from the entry's `resume` field: "goto:<step>" hands the
     call to that step, "end" ends it (with `end_status`), "resume" returns to wherever
     the call was interrupted — which depends on call history, so no target is guessed.
+    An entry with no `resume` is kept WITHOUT an `outcome` key (nothing is guessed);
+    the planner marks its scenario not plannable instead of the whole flow failing.
     `when` is kept verbatim, never evaluated. The agent's `prompt` wording is left in
     the raw source. Nothing about where an interrupt can fire is inferred.
     """
@@ -543,7 +545,12 @@ def parse_interrupts(raw: dict, step_ids: set[str]) -> tuple[list[dict], list[st
 
         resume = entry.get("resume")
         target = _goto_value(resume) if isinstance(resume, str) and resume.strip().startswith("goto:") else None
-        if resume == END:
+        if resume is None or (isinstance(resume, str) and not resume.strip()):
+            # The flow declares the interrupt but not what happens after it. Keep it with
+            # no outcome rather than reject the whole flow; the planner reports it as not
+            # plannable. A `resume` that IS given but invalid is still an error (a typo).
+            pass
+        elif resume == END:
             item["outcome"] = END
         elif resume == RESUME:
             item["outcome"] = RESUME

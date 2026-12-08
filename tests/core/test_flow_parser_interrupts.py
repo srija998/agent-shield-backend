@@ -158,9 +158,28 @@ def test_existing_resume_control_transitions_are_unaffected():
     assert r["interrupts"] == [{"id": "h", "outcome": "resume"}]
 
 
+def test_interrupt_without_resume_is_kept_without_outcome():
+    r = _parse(_flow([{"key": "hold", "priority": 20}, {"key": "stop", "resume": "end"}]))
+    assert r["interrupts"] == [{"id": "hold", "priority": 20}, {"id": "stop", "outcome": "end"}]
+
+
+def test_interrupt_without_resume_is_planned_as_not_plannable(maya):
+    """The real Maya flow with `resume` removed from its 'hold' interrupt: the flow still
+    parses, 'hold' is not plannable, and every other interrupt plans as before."""
+    from app.core.flow_scenario_planner import plan_flow_scenarios
+    raw, parsed = maya
+    doc = {**raw, "interrupts": [{k: v for k, v in i.items() if not (i["key"] == "hold" and k == "resume")}
+                                 for i in raw["interrupts"]]}
+    before = {s["interrupt"]["id"]: s for s in plan_flow_scenarios(parsed)["interrupt_scenarios"]}
+    after = {s["interrupt"]["id"]: s for s in plan_flow_scenarios(_parse(doc))["interrupt_scenarios"]}
+    assert after["hold"]["plannable"] is False
+    assert "no 'resume'" in after["hold"]["reason"]
+    assert after["hold"]["path"] == [] and after["hold"]["segments"] == []
+    assert {k: v for k, v in after.items() if k != "hold"} == {k: v for k, v in before.items() if k != "hold"}
+
+
 @pytest.mark.parametrize("interrupts,needle", [
     ([{"key": "h", "resume": "goto:nowhere"}], "interrupt 'h': resume points to unknown step 'nowhere'"),
-    ([{"key": "h"}], "interrupt 'h': resume must be 'end', 'resume' or 'goto:<step>'"),
     ([{"key": "h", "resume": "desk"}], "resume must be 'end', 'resume' or 'goto:<step>', got 'desk'"),
     ([{"key": "h", "resume": "goto:"}], "resume must be 'end', 'resume' or 'goto:<step>'"),
     ([{"resume": "end"}], "interrupts[0] must have a 'key'"),

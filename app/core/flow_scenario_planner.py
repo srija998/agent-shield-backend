@@ -264,6 +264,10 @@ class _Context:
             },
             "base_candidate_index": base[0],
         }
+        if "outcome" not in interrupt:
+            scenario.update({"plannable": False, "segments": [], "path": [],
+                             "reason": "the flow does not declare what happens after this interrupt (no 'resume')"})
+            return scenario
         if "unplaced" in placement:
             scenario.update({"plannable": False, "reason": placement["unplaced"], "segments": [], "path": []})
             return scenario
