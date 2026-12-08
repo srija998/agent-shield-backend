@@ -138,6 +138,18 @@ async def peek_opening_greeting(agent: Any, session_key: Any) -> Optional[str]:
     return None
 
 
+def voice_caller_profile(agent: Any, session_key: Any) -> dict:
+    """Read-only: the details of the person this voice call is to, as the agent's own call
+    set-up returned them (native_ws only, today: see voice_native_ws.caller_profile) —
+    {} for every other protocol. The caller simulation uses them to answer the agent's
+    identity questions (name, date of birth) instead of inventing values."""
+    if (agent.get("voice_protocol") or "http_json") == "native_ws":
+        from app.core.voice_native_ws import caller_profile
+
+        return caller_profile(session_key)
+    return {}
+
+
 def voice_session_ended(agent: Any, session_key: Any, trace: Optional[dict] = None) -> bool:
     """Read-only: has this conversation's voice session ended, so no further turn can be
     heard? `trace` is the latest turn's trace. Dispatches on voice_protocol like the

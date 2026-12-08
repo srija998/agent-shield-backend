@@ -81,6 +81,10 @@ Black box only — never imports agent code. An agent is an `agents` row:
   (up to 30): no AI Caller, no adaptive follow-up, no `MAX_TESTER_TURNS` cut. On a voice
   agent that speaks first (native_ws) it waits for the opening greeting before line 1,
   and stops sending once the agent has ended the call.
+  The caller simulation (a flow scenario's improvised lines and the AI Caller) plays the
+  person the call is to: native_ws reads them from the create-call response
+  (`protocol_config.caller_profile_path`, default `user`) and answers identity questions
+  (name, date of birth) with those values instead of inventing them.
 
 ## Flow-based testing
 Upload a flow (JSON/YAML) → `app/core/flow_parser.py` (LLM fallback

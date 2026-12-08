@@ -45,6 +45,7 @@ from app.core.voice_caller import (
     call_voice_agent,
     close_voice_session,
     peek_opening_greeting,
+    voice_caller_profile,
     voice_session_ended,
 )
 from app.db import (
@@ -294,6 +295,8 @@ async def play_voice_scenario(run_id: int, scenario: dict, agent: dict) -> int:
         greeting_fn=peek_opening_greeting,
         # Lets a flow scenario stop once the call is over; ignored by every other kind.
         session_ended_fn=voice_session_ended,
+        # Who the call is to, so the caller simulation answers identity questions truly.
+        caller_profile_fn=voice_caller_profile,
     ))
 
 
@@ -324,12 +327,13 @@ async def replay_scenario(run_id: int, scenario: dict, agent: dict) -> int:
     close_fn = close_voice_session if is_voice else None
     greeting_fn = peek_opening_greeting if is_voice else None
     session_ended_fn = voice_session_ended if is_voice else None
+    caller_profile_fn = voice_caller_profile if is_voice else None
     if is_voice:
         agent = _with_call_variables(agent, scenario)
     return await run_scenario(
         run_id, scenario, agent, idem_key=None,
         send_fn=send_fn, close_fn=close_fn, greeting_fn=greeting_fn,
-        session_ended_fn=session_ended_fn,
+        session_ended_fn=session_ended_fn, caller_profile_fn=caller_profile_fn,
     )
 
 

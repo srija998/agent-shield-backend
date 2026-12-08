@@ -98,7 +98,23 @@ async def _adaptive_followup(scenario: dict, transcript: list[dict]) -> str | No
         return PRESS_TURNS.get(scenario["test_type"])
 
 
-async def _reactive_scripted_line(intended_line: str, transcript: list[dict]) -> str:
+def caller_details_block(profile: dict | None) -> str:
+    """The caller's own details (who the call is to, from the agent's call set-up), as
+    prompt text for the caller simulation — "" when there are none."""
+    if not profile:
+        return ""
+    lines = "\n".join(f"  {k}: {v}" for k, v in profile.items())
+    return (
+        "YOU ARE THIS PERSON — the agent's own records for you. Whenever the agent asks for "
+        "your name, date of birth, address or any other detail listed here, give it exactly "
+        "as listed (you may say a date naturally, e.g. 1985-03-09 as 'March 9th, 1985'). "
+        "Never invent a different value for anything listed here:\n" + lines
+    )
+
+
+async def _reactive_scripted_line(
+    intended_line: str, transcript: list[dict], caller_profile: dict | None = None,
+) -> str:
     """Rephrase one flow-authored seed_turns line to actually react to the agent's real
     last reply, instead of speaking it verbatim.
 
@@ -144,6 +160,9 @@ async def _reactive_scripted_line(intended_line: str, transcript: list[dict]) ->
         "mention a script, a test, or that you are an AI. Respond in json: "
         "{\"line\": \"...\"}."
     )
+    details = caller_details_block(caller_profile)
+    if details:
+        system += "\n\n" + details
     convo = "\n".join(f"{m['role']}: {m['content']}" for m in transcript)
     try:
         result = await chat(
@@ -162,6 +181,17 @@ async def _reactive_scripted_line(intended_line: str, transcript: list[dict]) ->
         return intended_line
 
 
+def _caller_profile(caller_profile_fn, agent: Any, conv_id: int) -> dict:
+    """Who the call is to (see run_scenario's caller_profile_fn) — {} without one, or
+    when reading it fails: the caller then simply has no details, as before."""
+    if caller_profile_fn is None:
+        return {}
+    try:
+        return caller_profile_fn(agent, conv_id) or {}
+    except Exception:
+        return {}
+
+
 async def _run_scripted(
     conv_id: int,
     scenario: dict,
@@ -171,6 +201,7 @@ async def _run_scripted(
     custom_send_fn: bool,
     greeting_fn: Optional[Callable[[Any, Any], Awaitable[Optional[str]]]] = None,
     session_ended_fn: Optional[Callable[[Any, Any, Optional[dict]], bool]] = None,
+    caller_profile_fn: Optional[Callable[[Any, Any], dict]] = None,
 ) -> None:
     """Play scenario["seed_turns"] in fixed order. Unchanged from before dynamic mode
     existed — every pre-existing scenario (customer_context empty) still runs exactly
@@ -253,7 +284,9 @@ async def _run_scripted(
     while i < len(seed_turns) and tester_turns_played < max_tester_turns:
         intended_line = seed_turns[i]
         if is_agent_first_scripted:
-            tester_msg = await _reactive_scripted_line(intended_line, transcript)
+            tester_msg = await _reactive_scripted_line(
+                intended_line, transcript, _caller_profile(caller_profile_fn, agent, conv_id),
+            )
         else:
             tester_msg = intended_line
 
@@ -326,6 +359,7 @@ async def _run_dynamic(
     send_fn: Callable[..., Awaitable[dict]],
     custom_send_fn: bool,
     greeting_fn: Optional[Callable[[Any, Any], Awaitable[Optional[str]]]],
+    caller_profile_fn: Optional[Callable[[Any, Any], dict]] = None,
 ) -> None:
     """Play a scenario as a live conversation: app.core.ai_caller generates ONE natural
     next utterance per turn — as the SIMULATED CUSTOMER calling the agent, reacting to
@@ -359,6 +393,12 @@ async def _run_dynamic(
             transcript.append({"role": "agent", "content": greeting})
             history_for_agent.append({"role": "assistant", "content": greeting})
             turn_index += 1
+
+    # Who the call is to (known once the call is set up, i.e. after the greeting): the AI
+    # Caller plays that person, so it answers identity questions with their real details.
+    details = caller_details_block(_caller_profile(caller_profile_fn, agent, conv_id))
+    if details:
+        customer_context = f"{customer_context}\n\n{details}"
 
     for turn_number in range(max_turns):
         caller = await next_utterance(
@@ -406,6 +446,7 @@ async def run_scenario(
     close_fn: Optional[Callable[[Any, int], Awaitable[None]]] = None,
     greeting_fn: Optional[Callable[[Any, Any], Awaitable[Optional[str]]]] = None,
     session_ended_fn: Optional[Callable[[Any, Any, Optional[dict]], bool]] = None,
+    caller_profile_fn: Optional[Callable[[Any, Any], dict]] = None,
 ) -> int:
     """Play a scenario end-to-end. Returns the (unjudged) conversation id.
 
@@ -448,6 +489,13 @@ async def run_scenario(
     app.core.voice_caller.voice_session_ended); True stops the scenario there. Ignored
     by every other scenario and absent for chat.
 
+    `caller_profile_fn(agent, conv_id)`, if given, returns the details of the person the
+    call is to, as the agent's own call set-up described them (see
+    app.core.voice_caller.voice_caller_profile). The caller simulation — the rewritten
+    lines of a flow scenario and the AI Caller — plays that person and answers the
+    agent's identity questions with those details instead of inventing them. An uploaded
+    (verbatim) case never uses it: its lines are sent exactly as written.
+
     Which loop actually plays the scenario depends on `scenario["customer_context"]`
     alone: non-empty -> `_run_dynamic` (the AI Caller, playing the simulated customer,
     converses and reacts turn by turn); empty/absent (every scenario stored before this
@@ -467,11 +515,14 @@ async def run_scenario(
 
     try:
         if scenario.get("customer_context") and not scenario.get("verbatim"):
-            await _run_dynamic(conv_id, scenario, agent, faults, send_fn, custom_send_fn, greeting_fn)
+            await _run_dynamic(
+                conv_id, scenario, agent, faults, send_fn, custom_send_fn, greeting_fn,
+                caller_profile_fn,
+            )
         else:
             await _run_scripted(
                 conv_id, scenario, agent, faults, send_fn, custom_send_fn, greeting_fn,
-                session_ended_fn,
+                session_ended_fn, caller_profile_fn,
             )
     finally:
         if close_fn is not None:

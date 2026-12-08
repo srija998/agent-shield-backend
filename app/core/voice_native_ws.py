@@ -114,6 +114,10 @@ NATIVE_WS_DEFAULTS: dict = {
     # field when it is a non-empty string. null tenant_header = no such header.
     "tenant_header": "X-Tenant",
     "tenant_field": "client",
+    # Where the create-call response describes the person being called (e.g. Maya's
+    # {"user": {"name": ..., "dob": ...}}). The caller simulation answers the agent's
+    # identity questions with these details instead of inventing them. null = none.
+    "caller_profile_path": "user",
     # The JSON message sent for each caller line; {message} is the line (rendered with
     # app.core.adapter._render_body, like a chat agent's request_template). A JSON
     # object is accepted too.
@@ -213,9 +217,41 @@ class _Session:
     setup_error: Optional[str] = None
     # The agent's wire format (see protocol_config), fixed when the call is set up.
     config: dict = field(default_factory=lambda: dict(NATIVE_WS_DEFAULTS))
+    # The person this call is to, as the create-call response described them (see
+    # caller_profile_path): {"name": "...", "dob": "..."}. Empty when it gave none.
+    caller_profile: dict = field(default_factory=dict)
 
 
 _SESSIONS: dict[Any, _Session] = {}
+
+
+# Most details kept from the create-call response's caller profile, and longest value.
+CALLER_PROFILE_MAX_FIELDS = 12
+CALLER_PROFILE_MAX_VALUE_CHARS = 200
+
+
+def _caller_profile(data: Any, config: dict) -> dict:
+    """The person being called, from the create-call response: the plain (text, number,
+    true/false) fields of the object at `caller_profile_path`, as strings. {} when there
+    is no such path, no object there, or nothing usable in it."""
+    path = config.get("caller_profile_path")
+    found = _extract_by_path(data, path) if path and isinstance(data, (dict, list)) else None
+    if not isinstance(found, dict):
+        return {}
+    profile = {}
+    for key, value in found.items():
+        if isinstance(value, (str, int, float, bool)) and str(value).strip():
+            profile[str(key)] = str(value).strip()[:CALLER_PROFILE_MAX_VALUE_CHARS]
+        if len(profile) >= CALLER_PROFILE_MAX_FIELDS:
+            break
+    return profile
+
+
+def caller_profile(session_key: Any) -> dict:
+    """Read-only: the person this conversation's call is to (see _caller_profile), or {}
+    when the session is unknown or its create-call response described no one."""
+    session = _SESSIONS.get(session_key)
+    return dict(session.caller_profile) if session is not None else {}
 
 
 def _call_path(path: str, call_id: str) -> str:
@@ -507,6 +543,7 @@ async def _open_session(agent: Any, session: _Session) -> None:
         if not call_id:
             raise ValueError(f"POST {create_path} did not return a {config['call_id_path']}: {data!r}")
         session.call_id = str(call_id)
+        session.caller_profile = _caller_profile(data, config)
 
     session.ws = await websockets.connect(_ws_url(base_url, _call_path(config["ws_path"], session.call_id)))
 
