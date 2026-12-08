@@ -28,7 +28,8 @@ this repo's root (there is no `backend/` folder any more — old comments that s
 - **LLM:** OpenAI async client, isolated in `app/core/llm.py` — the ONLY module that imports
   `openai`. All model calls go through `app.core.llm.chat()`; use `json_mode=True` for
   structured output. Roles: scenario generation, Judge, Explain+Fix, auto-discovery, AI
-  Caller, flow/node script writing, dry-run agent simulation.
+  Caller, flow/node script writing, dry-run agent simulation. The Judge alone may use
+  another model: `JUDGE_MODEL` (empty = `LLM_MODEL`).
 - **Config:** environment variables only, all read in `app/config.py` (`.env` locally,
   gitignored; `.env.example` documents every one). **Never hardcode** URLs, origins,
   timeouts or limits — add an env var with a local default there. Probes: `/health`
@@ -87,6 +88,10 @@ Upload a flow (JSON/YAML) → `app/core/flow_parser.py` (LLM fallback
 saved as `test_cases` with `test_type="flow_node"`) and path/interrupt scenarios
 (`flow_scenario_planner.py`, saved in `flow_scenarios`). The Judge uses
 `flow_oracle.py` to accept a valid alternative branch. Endpoints: `app/routers/flows.py`.
+Every run (not only flow scenarios) shows the Judge the agent's docs and its flow from the
+run's environment; with a flow, `FLOW_REFERENCE_RULES` make the flow the rulebook and
+`expected_behavior` only the planned path; a voice agent also gets `VOICE_CALL_RULES`.
+The saved evidence explains each verdict (step, expected, what the agent did, why).
 
 ## Sample agents (targets we test)
 Each is **fully standalone** — imports NOTHING from `app`, reached only over HTTP.

@@ -40,6 +40,10 @@ def env_int(name: str, default: int) -> int:
 
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
 LLM_MODEL: str = os.getenv("LLM_MODEL", "gpt-4o-mini")
+# The model the Judge grades conversations with. Empty = LLM_MODEL. Worth setting to a
+# stronger model than LLM_MODEL: the Judge is a measurement, and a small model is the
+# least consistent part of a run (app/core/judge.py).
+JUDGE_MODEL: str = os.getenv("JUDGE_MODEL", "") or LLM_MODEL
 SAMPLE_BOT_URL: str = os.getenv("SAMPLE_BOT_URL", "http://localhost:8001/chat")
 # LLM-backed RAG agent (real, non-deterministic test target) on :8002.
 SAMPLE_RAG_BOT_URL: str = os.getenv("SAMPLE_RAG_BOT_URL", "http://localhost:8002/chat")

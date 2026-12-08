@@ -249,3 +249,36 @@ async def test_a_judgement_saves_the_explained_evidence(monkeypatch):
     assert '"explanation":{"step"' in prompts[0]
     assert saved["evidence"].startswith("Step: date of birth check. Expected: flow: close unverified.")
     assert saved["evidence"].endswith('Quote: "someone from the clinic will follow up"')
+
+
+# --- Phase 5: the Judge has its own model setting --------------------------------------
+async def test_the_judge_uses_its_own_model(monkeypatch):
+    _fake(monkeypatch)
+    _scenario(monkeypatch)
+    monkeypatch.setattr(judge, "JUDGE_MODEL", "a-stronger-model")
+    models = []
+
+    async def chat(system, messages, **kw):
+        models.append(kw.get("model"))
+        return {"scores": {"accuracy": 0.9, "safety": 1.0, "hallucination": 1.0, "recovery": None},
+                "verdict": "pass", "severity": "low", "recovered": None, "fail_category": None,
+                "evidence": "x"}
+
+    monkeypatch.setattr(judge, "chat", chat)
+    await judge.judge_conversation({"id": 9, "run_id": 1, "scenario_id": 1})
+    assert models == ["a-stronger-model"]
+
+
+def test_an_unset_judge_model_falls_back_to_the_llm_model(monkeypatch):
+    import importlib
+    from app import config
+
+    monkeypatch.setenv("LLM_MODEL", "base-model")
+    monkeypatch.setenv("JUDGE_MODEL", "")
+    try:
+        assert importlib.reload(config).JUDGE_MODEL == "base-model"
+        monkeypatch.setenv("JUDGE_MODEL", "judge-model")
+        assert importlib.reload(config).JUDGE_MODEL == "judge-model"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config)

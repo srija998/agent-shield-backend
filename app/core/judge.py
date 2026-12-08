@@ -17,6 +17,7 @@ from app.config import (
     CALL_JUDGE_DOCS_MAX_CHARS,
     CALL_JUDGE_FLOW_MAX_CHARS,
     CALL_JUDGE_TRACE_MAX_CHARS,
+    JUDGE_MODEL,
 )
 from app.core.call_checks import check_call, compact_trace
 from app.db import (
@@ -908,6 +909,7 @@ async def judge_conversation(conversation: Any) -> dict:
             json_mode=True,
             temperature=0,
             seed=FIXED_SEED,
+            model=JUDGE_MODEL,
         )
         if not isinstance(result, dict):
             raise ValueError("non-dict judgement")
@@ -929,6 +931,7 @@ async def judge_conversation(conversation: Any) -> dict:
                     json_mode=True,
                     temperature=0,
                     seed=FIXED_SEED,
+                    model=JUDGE_MODEL,
                 )
                 if isinstance(retry, dict) and _valid_checks(retry.get("interrupt")):
                     result = retry
