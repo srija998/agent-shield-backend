@@ -48,6 +48,8 @@ class _Judge:
         monkeypatch.setattr(judge, "get_agent", lambda aid, *_: {"id": aid, "voice_protocol": protocol,
                                                               "reports_flow_signals": signals})
         monkeypatch.setattr(judge, "update_conversation_verdict", lambda *a: setattr(self, "saved", a))
+        # No uploaded docs/flow for this agent: the prompts below are the scenario's own.
+        monkeypatch.setattr(judge, "list_agent_flows", lambda aid, *_: [])
 
         async def chat(system, messages, **kw):
             self.calls.append({"system": system, "user": messages[0]["content"]})

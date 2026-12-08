@@ -82,7 +82,7 @@ async def _judge(monkeypatch, msgs, source, llm_verdict="pass"):
     monkeypatch.setattr(judge, "get_messages", lambda cid: msgs)
     monkeypatch.setattr(judge, "get_run", lambda rid: {"id": rid, "agent_id": 3, "source": source})
     monkeypatch.setattr(judge, "get_agent", lambda aid, *_: {"id": 3, "name": "Maya", "description": "Renewals."})
-    monkeypatch.setattr(judge, "list_agent_flows", lambda aid: [])
+    monkeypatch.setattr(judge, "list_agent_flows", lambda aid, *_: [])
     monkeypatch.setattr(judge, "update_conversation_verdict",
                         lambda cid, verdict, severity, recovered, scores, evidence: saved.update(
                             verdict=verdict, severity=severity, scores=scores, evidence=evidence))
@@ -141,7 +141,7 @@ FLOW_ROW = {
 def _block(monkeypatch, agent=AGENT, flow=FLOW_ROW):
     monkeypatch.setattr(judge, "get_run", lambda rid: {"id": rid, "agent_id": 3, "source": "imported"})
     monkeypatch.setattr(judge, "get_agent", lambda aid, *_: dict(agent))
-    monkeypatch.setattr(judge, "list_agent_flows", lambda aid: [{"id": 9}] if flow else [])
+    monkeypatch.setattr(judge, "list_agent_flows", lambda aid, *_: [{"id": 9}] if flow else [])
     monkeypatch.setattr(judge, "get_agent_flow", lambda fid: flow)
     return judge._agent_block({"run_id": 1})
 
