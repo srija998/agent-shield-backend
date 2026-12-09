@@ -237,6 +237,9 @@ S3_APP_PREFIX: str = os.getenv("S3_APP_PREFIX", "agent-shield").strip().strip("/
 # --- Flow-based testing ------------------------------------------------------
 FLOW_DEFAULT_MAX_SCENARIOS: int = env_int("FLOW_DEFAULT_MAX_SCENARIOS", 20)
 FLOW_HARD_MAX_SCENARIOS: int = env_int("FLOW_HARD_MAX_SCENARIOS", 50)
+# Scripts generated at once (one LLM call each) when "Run selected / Run all" prepares
+# scenarios that have no saved script yet.
+FLOW_SCRIPT_CONCURRENCY: int = env_int("FLOW_SCRIPT_CONCURRENCY", 4)
 
 # --- Agent name mapping (mapping.yaml) -------------------------------
 # Maps the internal agent identifier used in the repo (Domain.key, or the module name

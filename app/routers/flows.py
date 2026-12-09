@@ -8,15 +8,17 @@ same AgentTestWorkflow/RunGroupWorkflow, activities, scripted runner
 every other test uses. This module adds no second voice-testing engine; see
 app.core.node_script.to_scenario_dict for how a script becomes that existing shape.
 """
+import asyncio
 import hashlib
 import json as _json
+import logging
 import re
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.config import TEMPORAL_TASK_QUEUE, WORK_CONCURRENCY
+from app.config import FLOW_SCRIPT_CONCURRENCY, TEMPORAL_TASK_QUEUE, WORK_CONCURRENCY
 from app.environment import current_environment
 from app.core.flow_graph import (
     BRANCH,
@@ -69,6 +71,8 @@ from app.db import (
     update_test_case,
     upsert_flow_scenario_script,
 )
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["flows"])
 
@@ -1100,8 +1104,15 @@ async def run_flow_scenario(flow_id: int, scenario_id: str) -> dict:
 
 
 class RunScenariosRequest(BaseModel):
-    """Which SAVED scenarios to run together. Omitted / null = every saved scenario."""
+    """Which scenarios to run together. Omitted / null = every saved scenario.
+
+    With `prepare`, the chosen ids may be any planned scenario: one without a saved
+    script first gets one generated and saved (which saves the scenario too), exactly as
+    the per-scenario Generate + Save would; saved scripts are used as they are.
+    `test_data` is what Generate takes for interrupt scripts (`user.*` / `call.*`)."""
     scenario_ids: list[str] | None = None
+    prepare: bool = False
+    test_data: dict[str, str] | None = None
 
 
 def _skip_reason(detail) -> str:
@@ -1118,9 +1129,23 @@ async def run_flow_scenarios(flow_id: int, body: RunScenariosRequest | None = No
     one that cannot run (no saved script, outdated script, ...) is skipped and listed
     in `skipped` with the reason, and the others still run. 409 if none can run.
 
-    `scenarios` maps each scenario id to the title its call has in the report."""
+    `scenarios` maps each scenario id to the title its call has in the report;
+    `prepared` lists the scenarios whose script was generated for this run."""
     body = body or RunScenariosRequest()
     flow, graph = _load_flow_graph(flow_id)
+    prepared: list[str] = []
+    not_prepared: list[dict] = []
+    if body.prepare:
+        if not body.scenario_ids:
+            raise HTTPException(status_code=422, detail={"errors": ["select at least one scenario to run"]})
+        prepared, not_prepared = await _prepare_scripts(flow_id, list(dict.fromkeys(body.scenario_ids)), body.test_data)
+        failed = {s["id"] for s in not_prepared}
+        body = RunScenariosRequest(scenario_ids=[i for i in body.scenario_ids if i not in failed])
+        if not body.scenario_ids:
+            raise HTTPException(
+                status_code=409,
+                detail={"errors": ["none of the chosen scenarios can run"], "skipped": not_prepared},
+            )
     rows = list_flow_scenarios(flow_id)
 
     if body.scenario_ids is None:
@@ -1141,7 +1166,7 @@ async def run_flow_scenarios(flow_id: int, body: RunScenariosRequest | None = No
 
     agent = _flow_agent(flow)
     runnable: list[tuple[dict, dict]] = []
-    skipped: list[dict] = []
+    skipped: list[dict] = list(not_prepared)
     for row in chosen:
         try:
             if row["category"] == INTERRUPT_CATEGORY:
@@ -1180,7 +1205,53 @@ async def run_flow_scenarios(flow_id: int, body: RunScenariosRequest | None = No
             {"id": row["scenario_key"], "name": row["name"], "title": s["title"]} for row, s in runnable
         ],
         "skipped": skipped,
+        "prepared": prepared,
     }
+
+
+def _has_saved_script(row: dict | None) -> bool:
+    if row is None:
+        return False
+    scenario = _stored_scenario(row)
+    return bool(scenario["turns"] and scenario["test_goal"])
+
+
+async def _prepare_scripts(
+    flow_id: int, scenario_ids: list[str], test_data: dict[str, str] | None,
+) -> tuple[list[str], list[dict]]:
+    """Generate and save a script for each of `scenario_ids` that has no saved one, a few
+    at a time (FLOW_SCRIPT_CONCURRENCY), through the same generate + save endpoints the
+    per-scenario buttons use. Returns (ids prepared, [{id, name, reason}] that could not
+    be); one failure never stops the others."""
+    todo = [i for i in scenario_ids if not _has_saved_script(get_flow_scenario(flow_id, i))]
+    limit = asyncio.Semaphore(max(1, FLOW_SCRIPT_CONCURRENCY))
+
+    async def prepare(scenario_id: str) -> dict | None:
+        async with limit:
+            try:
+                draft = await generate_flow_scenario_script(
+                    flow_id, scenario_id, GenerateFlowScript(test_data=test_data)
+                )
+                save_flow_scenario_script(flow_id, scenario_id, SaveFlowScenarioScript(
+                    test_goal=draft["test_goal"], turns=draft["turns"],
+                    setup=draft.get("setup"), expectations=draft.get("expectations"),
+                ))
+                return None
+            except HTTPException as e:
+                reason = _skip_reason(e.detail)
+            except Exception as e:  # e.g. the LLM is unreachable: skip this one, keep the rest
+                log.warning("could not prepare flow %s scenario %s: %s", flow_id, scenario_id, e)
+                reason = f"{type(e).__name__}: {e}"
+            row = get_flow_scenario(flow_id, scenario_id)
+            return {
+                "id": scenario_id, "name": row["name"] if row else scenario_id,
+                "reason": f"Could not generate a script: {reason}",
+            }
+
+    results = await asyncio.gather(*(prepare(i) for i in todo))
+    failed = [r for r in results if r]
+    failed_ids = {r["id"] for r in failed}
+    return [i for i in todo if i not in failed_ids], failed
 
 
 def _path_run_input(flow: dict, graph: dict, flow_id: int, scenario_id: str, row: dict) -> tuple[dict, dict]:

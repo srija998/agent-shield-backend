@@ -7,6 +7,7 @@ path verification / script validation code.
 import json
 
 import pytest
+from fastapi import HTTPException
 
 from app.routers import flows as flows_router
 from tests.routers.test_flow_scenario_run import (  # noqa: F401  (pytest fixtures)
@@ -116,3 +117,76 @@ def test_temporal_down_is_503(client, saved, monkeypatch):
     monkeypatch.setattr(flows_router, "get_client", down)
     assert _batch(client).status_code == 503
     assert ("update_run", {"status": "error", "finished": True}) in saved.calls
+
+
+# ---------------------------------------------------------------------------
+# prepare: scenarios without a saved script get one generated + saved, then run
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def prep(saved, monkeypatch):
+    """Fakes the per-scenario generate + save endpoints the preparing step calls (both
+    are tested on their own); records what was generated and with which test data."""
+    del saved.saved[(1, HAPPY_ID)]  # planned, but not saved at all yet
+    saved.generated, saved.fail = [], set()
+
+    async def generate(flow_id, scenario_id, body):
+        saved.generated.append((scenario_id, body.test_data))
+        if scenario_id in saved.fail:
+            raise HTTPException(status_code=422, detail={"errors": ["model returned an invalid script"]})
+        return {"test_goal": "Verify happy path.", "turns": [{"step": 1, "node_id": "greeting"}]}
+
+    def save(flow_id, scenario_id, body):
+        row = _row(key=scenario_id, path=HAPPY, test_goal=body.test_goal)
+        row.update(id=20 + len(saved.saved), category="happy_path", name="Happy Path")
+        saved.saved[(flow_id, scenario_id)] = row
+
+    monkeypatch.setattr(flows_router, "generate_flow_scenario_script", generate)
+    monkeypatch.setattr(flows_router, "save_flow_scenario_script", save)
+    return saved
+
+
+def test_prepare_generates_saves_and_runs_an_unsaved_scenario(client, prep):
+    res = _batch(client, json={"scenario_ids": [HAPPY_ID, RECOVERY_ID], "prepare": True,
+                               "test_data": {"user.first_name": "Daniel"}})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["prepared"] == [HAPPY_ID]
+    assert prep.generated == [(HAPPY_ID, {"user.first_name": "Daniel"})]  # saved script not regenerated
+    assert [s["id"] for s in body["scenarios"]] == [HAPPY_ID, RECOVERY_ID]
+    [target] = prep.started[0]["input"].targets
+    assert len(target.scenarios) == 2
+
+
+def test_prepare_also_fills_in_a_saved_scenario_without_a_script(client, prep):
+    row = _row(key=HAPPY_ID, path=HAPPY, turns=None)
+    row.update(id=11, category="happy_path", name="Happy Path")
+    prep.saved[(1, HAPPY_ID)] = row  # saved earlier, no script yet
+    res = _batch(client, json={"scenario_ids": [HAPPY_ID], "prepare": True})
+    assert res.status_code == 200, res.text
+    assert res.json()["prepared"] == [HAPPY_ID]
+    assert [s["id"] for s in res.json()["scenarios"]] == [HAPPY_ID]
+
+
+def test_a_script_that_cannot_be_generated_is_skipped_and_the_rest_run(client, prep):
+    prep.fail = {HAPPY_ID}
+    res = _batch(client, json={"scenario_ids": [HAPPY_ID, RECOVERY_ID], "prepare": True})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert [s["id"] for s in body["scenarios"]] == [RECOVERY_ID]
+    assert body["skipped"] == [{
+        "id": HAPPY_ID, "name": HAPPY_ID,
+        "reason": "Could not generate a script: model returned an invalid script",
+    }]
+
+
+def test_nothing_preparable_is_409_and_nothing_starts(client, prep):
+    prep.fail = {HAPPY_ID}
+    res = _batch(client, json={"scenario_ids": [HAPPY_ID], "prepare": True})
+    assert res.status_code == 409
+    assert res.json()["detail"]["skipped"][0]["id"] == HAPPY_ID
+    assert prep.started == []
+
+
+def test_prepare_needs_chosen_scenarios(client, prep):
+    assert _batch(client, json={"prepare": True}).status_code == 422
+    assert prep.generated == [] and prep.started == []
