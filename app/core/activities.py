@@ -54,7 +54,6 @@ from app.db import (
     get_conversations_for_run,
     get_messages,
     get_run,
-    get_tenant,
     get_scenario,
     replace_scenarios,
     update_run,
@@ -199,8 +198,7 @@ def save_report_pdf(run_id: int) -> str | None:
     `<bucket>/<key>` location, or None when storage is not configured or the run's agent
     is gone (no tenant, so no bucket)."""
     from app.core import storage
-    from app.core.report import report_payload
-    from app.core.report_pdf import build_report_pdf
+    from app.core.report import report_pdf, store_report_pdf
 
     if not storage.enabled():
         return None
@@ -208,14 +206,7 @@ def save_report_pdf(run_id: int) -> str | None:
     if run is None:
         return None
     run = dict(run)
-    agent = get_agent(run["agent_id"])
-    tenant = get_tenant(agent["tenant_id"]) if agent else None
-    if tenant is None:
-        return None
-    pdf = build_report_pdf(report_payload(run), agent["name"])
-    location = storage.upload_report(tenant["name"], run.get("environment") or "dev", run_id, pdf)
-    update_run(run_id, report_pdf_key=location)
-    return location
+    return store_report_pdf(run, report_pdf(run))
 
 
 # ---------------------------------------------------------------------------

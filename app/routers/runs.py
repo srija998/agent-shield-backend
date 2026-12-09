@@ -5,6 +5,8 @@ request, write the run rows so the client immediately has ids to poll, and submi
 RunGroupWorkflow. They never wait for a run — progress is read back from PostgreSQL by
 GET /runs/group/{id}, which is why none of this is visible to the frontend.
 """
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
@@ -21,7 +23,7 @@ from app.core.launch import (
 from app.access import current_tenant
 from app.environment import current_environment
 from app.core import storage
-from app.core.report import report_payload
+from app.core.report import report_payload, report_pdf, store_report_pdf
 from app.temporal.client import get_client
 from app.temporal.workflows import AgentTestInput, RunGroupInput, RunGroupWorkflow
 from app.db import (
@@ -31,6 +33,8 @@ from app.db import (
     run_group_exists,
     update_run,
 )
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -319,14 +323,27 @@ def get_report(run_id: int) -> dict:
 
 @router.get("/{run_id}/report.pdf")
 def get_report_pdf(run_id: int) -> Response:
-    """The run's report as the PDF saved in object storage when the run finished."""
+    """The run's report as a PDF: the one saved in object storage when the run finished,
+    or — when none was saved (storage off, or the upload failed) — the same PDF built
+    now from the stored results, and then saved to storage too when it is on (a failed
+    upload is logged; the download still works). 409 while the run is still going."""
     run = get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"run {run_id} not found")
+    run = dict(run)
     key = run.get("report_pdf_key")
     pdf = storage.download_report(key) if key and storage.enabled() else None
     if pdf is None:
-        raise HTTPException(status_code=404, detail=f"no PDF report saved for run {run_id}")
+        if not run.get("finished_at"):
+            raise HTTPException(
+                status_code=409, detail=f"run {run_id} is still running — its report is ready when it finishes"
+            )
+        pdf = report_pdf(run)
+        if storage.enabled():
+            try:
+                store_report_pdf(run, pdf)
+            except Exception as e:  # storage trouble must not cost the user the download
+                log.warning("could not save the PDF report of run %s: %s", run_id, e)
     return Response(
         content=pdf, media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="agentshield-run-{run_id}.pdf"'},

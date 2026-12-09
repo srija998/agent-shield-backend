@@ -1,3 +1,5 @@
+import pytest
+
 from app.core import activities, report, storage
 from app.core.report_pdf import build_report_pdf
 
@@ -33,9 +35,9 @@ def test_save_report_pdf_uploads_to_the_tenants_bucket_under_the_runs_environmen
         uploads.append((tenant, env, run_id)) or "client-a-imports-nonprod/qa/k.pdf"))
     monkeypatch.setattr(activities, "get_run",
                         lambda rid: {"id": rid, "agent_id": 3, "environment": "qa"})
-    monkeypatch.setattr(activities, "get_agent", lambda aid: {"name": "Maya", "tenant_id": 2})
-    monkeypatch.setattr(activities, "get_tenant", lambda tid: {"id": tid, "name": "client_a"})
-    monkeypatch.setattr(activities, "update_run", lambda rid, **kw: updates.append((rid, kw)))
+    monkeypatch.setattr(report, "get_agent", lambda aid: {"name": "Maya", "tenant_id": 2})
+    monkeypatch.setattr(report, "get_tenant", lambda tid: {"id": tid, "name": "client_a"})
+    monkeypatch.setattr(report, "update_run", lambda rid, **kw: updates.append((rid, kw)))
     monkeypatch.setattr(report, "report_payload", lambda run: {
         "run": {"id": run["id"], "status": "done"}, "conversations": []})
 
@@ -80,3 +82,9 @@ def test_pdf_builds_for_a_call_without_scores_or_evidence():
         "conversations": [{"id": 1, "scenario_title": "Happy", "verdict": "pass", "messages": []}],
     }
     assert build_report_pdf(payload, "Maya").startswith(b"%PDF")
+
+
+def test_store_report_pdf_skips_a_run_whose_agent_is_gone(monkeypatch):
+    monkeypatch.setattr(report, "get_agent", lambda aid: None)
+    monkeypatch.setattr(storage, "upload_report", lambda *a: pytest.fail("must not upload"))
+    assert report.store_report_pdf({"id": 1, "agent_id": 9}, b"%PDF-x") is None

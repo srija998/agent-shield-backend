@@ -9,13 +9,17 @@ Temporal payload is limited to about 2 MB; `run_id` points at the full report.
 """
 import json
 
+from app.core import storage
 from app.core.mock_agent import is_mock
+from app.core.report_pdf import build_report_pdf
 from app.db import (
     build_conversation_payload,
     get_agent,
     get_conversations_for_run,
     get_run,
     get_scenarios_for_run,
+    get_tenant,
+    update_run,
 )
 
 # Long free-text fields are cut to this many characters in the summary. Together with
@@ -57,6 +61,26 @@ def report_payload(run: dict) -> dict:
         # A PDF of this report is saved in object storage (GET /runs/{id}/report.pdf).
         "pdf_saved": bool(run.get("report_pdf_key")),
     }
+
+
+def report_pdf(run: dict) -> bytes:
+    """The run's report as a PDF, built from its stored results."""
+    agent = get_agent(run["agent_id"])
+    return build_report_pdf(report_payload(run), agent["name"] if agent else f"Agent {run['agent_id']}")
+
+
+def store_report_pdf(run: dict, pdf: bytes) -> str | None:
+    """Upload the run's PDF to its tenant's bucket (app.core.storage) and remember where
+    on the run. Returns that `<bucket>/<key>` location, or None when the run's agent is
+    gone (no tenant, so no bucket). Raises when the upload fails. Callers check
+    storage.enabled() first."""
+    agent = get_agent(run["agent_id"])
+    tenant = get_tenant(agent["tenant_id"]) if agent else None
+    if tenant is None:
+        return None
+    location = storage.upload_report(tenant["name"], run.get("environment") or "dev", run["id"], pdf)
+    update_run(run["id"], report_pdf_key=location)
+    return location
 
 
 def _cut(text: str | None) -> str | None:
